@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (WPBakery, ACF, headers, kleuren, navigatie, widgets, cache, theme-instellingen, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, shortcode-correcties).
- * Version: 3.30.2
+ * Version: 3.31.0
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '3.30.2' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '3.31.0' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -3837,6 +3837,43 @@ add_action( 'wp_ajax_aspera_refresh_audit', function () {
     wp_send_json_success( [ 'reload' => true ] );
 } );
 
+/**
+ * Categorieën die de beheerder in het dashboard heeft uitgezet. Ze worden in
+ * /site/audit nog wel gecontroleerd, maar tellen niet mee in score en tellingen.
+ */
+function aspera_disabled_categories(): array {
+    $raw = get_option( 'aspera_audit_disabled_categories', [] );
+    if ( ! is_array( $raw ) ) return [];
+    return array_values( array_unique( array_filter( array_map( 'sanitize_key', $raw ) ) ) );
+}
+
+add_action( 'wp_ajax_aspera_toggle_category', function () {
+    if ( ! aspera_user_is_administrator() ) {
+        wp_send_json_error( 'Onvoldoende rechten.' );
+    }
+    check_ajax_referer( 'aspera_refresh_nonce', 'nonce' );
+
+    $cat     = sanitize_key( wp_unslash( $_POST['category'] ?? '' ) );
+    $enabled = ( $_POST['enabled'] ?? '' ) === '1';
+
+    // Alleen categorieën die in de laatste audit voorkwamen
+    $snapshot = get_option( 'aspera_audit_snapshot' );
+    $cats     = is_string( $snapshot ) ? json_decode( $snapshot, true ) : [];
+    if ( $cat === '' || ! is_array( $cats ) || ! isset( $cats[ $cat ] ) ) {
+        wp_send_json_error( 'Onbekende categorie.' );
+    }
+
+    $disabled = aspera_disabled_categories();
+    if ( $enabled ) {
+        $disabled = array_values( array_diff( $disabled, [ $cat ] ) );
+    } elseif ( ! in_array( $cat, $disabled, true ) ) {
+        $disabled[] = $cat;
+    }
+    update_option( 'aspera_audit_disabled_categories', $disabled, false );
+
+    wp_send_json_success( [ 'disabled' => $disabled ] );
+} );
+
 add_action( 'wp_ajax_aspera_add_exception', function () {
     check_ajax_referer( 'aspera_refresh_nonce', 'nonce' );
     if ( ! aspera_user_is_administrator() ) wp_die( -1 );
@@ -4983,6 +5020,9 @@ function aspera_dashboard_widget_render(): void {
         $exc_index[ $e['id'] ] = true;
     }
 
+    // ── Uitgeschakelde categorieën (huidige instelling, voor de toggles) ──────
+    $disabled_setting = array_flip( aspera_disabled_categories() );
+
     // ── Inline stijlen (native WP admin kleuren) ──────────────────────────────
     echo '<style>
         #aspera-audit-page details > summary { list-style: none; user-select: none; }
@@ -5091,6 +5131,17 @@ function aspera_dashboard_widget_render(): void {
         #aspera-audit-page .aspera-toggle-all-bar { display:flex; justify-content:flex-end; margin:0 0 8px; }
         #aspera-audit-page .aspera-toggle-all-btn { background:none; border:1px solid #c3c4c7; border-radius:3px; padding:3px 9px; font-size:12px; color:#50575e; cursor:pointer; }
         #aspera-audit-page .aspera-toggle-all-btn:hover { background:#f0f0f1; color:#1d2327; }
+        #aspera-audit-page .aspera-cat-switch { position:relative; display:inline-block; width:30px; height:16px; padding:0; margin-left:6px; border:none; border-radius:8px; background:#2271b1; cursor:pointer; flex-shrink:0; vertical-align:middle; transition:background 0.15s; }
+        #aspera-audit-page .aspera-cat-switch::after { content:""; position:absolute; top:2px; left:16px; width:12px; height:12px; border-radius:50%; background:#fff; transition:left 0.15s; }
+        #aspera-audit-page .aspera-cat-switch[aria-checked="false"] { background:#a7aaad; }
+        #aspera-audit-page .aspera-cat-switch[aria-checked="false"]::after { left:2px; }
+        #aspera-audit-page .aspera-cat-switch:focus-visible { outline:2px solid #1d2327; outline-offset:2px; }
+        #aspera-audit-page .aspera-cat-switch:disabled { opacity:0.5; cursor:wait; }
+        #aspera-audit-page .aspera-cat-disabled .aspera-cat-label,
+        #aspera-audit-page .aspera-cat-disabled .aspera-cat-badges > span { opacity:0.45; }
+        #aspera-audit-page .aspera-cat-off-label { font-size:11px; color:#646970; font-style:italic; }
+        #aspera-audit-page.is-filtering .aspera-cat-details.aspera-cat-disabled { display:none; }
+        @media print { #aspera-audit-page .aspera-cat-switch { display:none !important; } }
     </style>';
 
     // ── Nog geen audit ─────────────────────────────────────────────────────────
@@ -5130,6 +5181,7 @@ function aspera_dashboard_widget_render(): void {
     // ── Tel fixable violations (alle, niet alleen bulk-safe) ──────────────────
     $fixable_total = 0;
     foreach ( $cats as $cat_data ) {
+        if ( ! empty( $cat_data['disabled'] ) ) continue;
         foreach ( $cat_data['violations'] ?? [] as $_v ) {
             $eid = $_v['exception_id'] ?? '';
             if ( $eid && isset( $exc_index[ $eid ] ) ) continue;
@@ -5145,6 +5197,7 @@ function aspera_dashboard_widget_render(): void {
     $passed_per_cat = [];
     $passed_total   = 0;
     foreach ( $cats as $cat_key => $cat_data ) {
+        if ( ! empty( $cat_data['disabled'] ) ) continue;
         $registry_rules = $rules_registry[ $cat_key ] ?? [];
         if ( empty( $registry_rules ) ) continue;
         $violation_rules = [];
@@ -5170,6 +5223,7 @@ function aspera_dashboard_widget_render(): void {
     $bulk_fixable_count = 0;
     $bulk_safe_actions  = [ 'add_attribute', 'remove_attribute', 'replace_value' ];
     foreach ( $cats as $_c ) {
+        if ( ! empty( $_c['disabled'] ) ) continue;
         foreach ( $_c['violations'] ?? [] as $_v ) {
             $eid = $_v['exception_id'] ?? '';
             if ( $eid && isset( $exc_index[ $eid ] ) ) continue;
@@ -5335,16 +5389,25 @@ function aspera_dashboard_widget_render(): void {
         // Categorie met uitsluitend observations — niet highlighten
         $obs_only = ( $active_count > 0 && $worst === 'observation' );
 
-        $is_open  = ( $active_count > 0 && ! $obs_only || $cat_err ) ? ' open' : '';
-        $row_bg   = ( $active_count > 0 && ! $obs_only ) ? '#fff8f8' : '#f6f7f7';
-        $font_w   = ( $active_count > 0 && ! $obs_only ) ? '600' : '400';
+        // Uitgeschakeld in de laatste audit (telt niet mee) vs. huidige instelling
+        $cat_disabled = ! empty( $cat['disabled'] );
+        $cat_enabled_setting = ! isset( $disabled_setting[ $key ] );
+        $highlight = ( $active_count > 0 && ! $obs_only && ! $cat_disabled );
 
-        echo '<details' . $is_open . ' class="aspera-cat-details" data-cat="' . esc_attr( $key ) . '" style="border-bottom:1px solid #dcdcde;">';
+        $is_open  = ( ! $cat_disabled && ( $active_count > 0 && ! $obs_only || $cat_err ) ) ? ' open' : '';
+        $row_bg   = $highlight ? '#fff8f8' : '#f6f7f7';
+        $font_w   = $highlight ? '600' : '400';
+
+        echo '<details' . $is_open . ' class="aspera-cat-details' . ( $cat_disabled ? ' aspera-cat-disabled' : '' ) . '" data-cat="' . esc_attr( $key ) . '" style="border-bottom:1px solid #dcdcde;">';
         echo '<summary style="display:flex;align-items:center;justify-content:space-between;padding:7px 12px;cursor:pointer;background:' . esc_attr( $row_bg ) . ';">';
         echo '<span style="font-size:13px;font-weight:' . $font_w . ';color:#1d2327;">';
-        echo '<span class="aspera-chevron">▶</span>' . esc_html( $label );
+        echo '<span class="aspera-chevron">▶</span><span class="aspera-cat-label">' . esc_html( $label ) . '</span>';
+        if ( $cat_disabled ) {
+            echo ' <span class="aspera-cat-off-label">Uitgeschakeld, telt niet mee in de score</span>';
+        }
         echo '</span>';
         echo '<span style="display:flex;align-items:center;gap:5px;">';
+        echo '<span class="aspera-cat-badges" style="display:flex;align-items:center;gap:5px;">';
         if ( $active_count === 0 ) {
             echo '<span style="background:' . esc_attr( $badge_bg ) . ';color:#fff;border-radius:10px;padding:1px 8px;font-size:11px;font-weight:700;min-width:20px;text-align:center;">0</span>';
         } else {
@@ -5367,6 +5430,11 @@ function aspera_dashboard_widget_render(): void {
             $col  = $cd > 0 ? '#d63638' : '#00a32a';
             echo '<span style="background:' . $bg . ';color:' . $col . ';border-radius:10px;padding:1px 7px;font-size:11px;font-weight:700;" title="Verschil sinds vorige run">' . $sign . $cd . '</span>';
         }
+        echo '</span>'; // end badges
+        $switch_title = $cat_enabled_setting
+            ? 'Categorie telt mee in de score. Klik om uit te schakelen.'
+            : 'Categorie telt niet mee in de score. Klik om in te schakelen.';
+        echo '<button type="button" class="aspera-cat-switch" role="switch" aria-checked="' . ( $cat_enabled_setting ? 'true' : 'false' ) . '" aria-label="' . esc_attr( $label . ' meetellen in de score' ) . '" title="' . esc_attr( $switch_title ) . '" data-cat="' . esc_attr( $key ) . '" data-nonce="' . esc_attr( $nonce ) . '"></button>';
         echo '</span>';
         echo '</summary>';
 
@@ -5820,6 +5888,41 @@ function aspera_dashboard_widget_script(): void {
             refreshBtn.addEventListener('click', function () { runAudit(); });
         }
 
+        // ── Categorie aan/uit (telt mee in score) ────────────────────────────
+        document.querySelectorAll('.aspera-cat-switch').forEach(function (sw) {
+            sw.addEventListener('click', function (e) {
+                // Voorkom dat de klik de <details> open- of dichtklapt
+                e.preventDefault();
+                e.stopPropagation();
+                if (sw.disabled) return;
+                var enable = sw.getAttribute('aria-checked') !== 'true';
+                sw.setAttribute('aria-checked', enable ? 'true' : 'false');
+                document.querySelectorAll('.aspera-cat-switch').forEach(function (b) { b.disabled = true; });
+                fetch(ajaxurl, {
+                    method:  'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body:    'action=aspera_toggle_category&nonce=' + encodeURIComponent(sw.dataset.nonce)
+                           + '&category=' + encodeURIComponent(sw.dataset.cat)
+                           + '&enabled=' + (enable ? '1' : '0')
+                })
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    if (!data.success) throw new Error(data.data || 'onbekend');
+                    runAudit(enable
+                        ? 'Categorie ingeschakeld, audit wordt opnieuw uitgevoerd\u2026'
+                        : 'Categorie uitgeschakeld, audit wordt opnieuw uitgevoerd\u2026');
+                })
+                .catch(function (err) {
+                    sw.setAttribute('aria-checked', enable ? 'false' : 'true');
+                    document.querySelectorAll('.aspera-cat-switch').forEach(function (b) { b.disabled = false; });
+                    if (status) {
+                        status.style.color = '#d63638';
+                        status.textContent = 'Fout bij opslaan: ' + err.message;
+                    }
+                });
+            });
+        });
+
         // ── Ont-negeer alles ─────────────────────────────────────────────────
         document.querySelectorAll('.aspera-reset-exc-btn').forEach(function (btn) {
             btn.addEventListener('click', function () {
@@ -6257,6 +6360,7 @@ function aspera_dashboard_widget_script(): void {
                 var fixes = [];
                 document.querySelectorAll('.aspera-fix-btn').forEach(function (btn) {
                     if (btn.disabled) return;
+                    if (btn.closest('.aspera-cat-disabled')) return;
                     try {
                         var fix = JSON.parse(btn.dataset.fix);
                         if (fix && safeActions.indexOf(fix.action) !== -1) {
@@ -6378,6 +6482,7 @@ function aspera_dashboard_widget_script(): void {
                 var byPost = {};
                 document.querySelectorAll('.aspera-tab-content[data-tab-content="issues"] .aspera-viol-row').forEach(function (row) {
                     if (row.classList.contains('aspera-ignored')) return;
+                    if (row.closest('.aspera-cat-disabled')) return;
                     var pid = row.dataset.postId || '0';
                     if (!byPost[pid]) byPost[pid] = [];
                     byPost[pid].push(row);
@@ -13793,11 +13898,27 @@ add_action( 'rest_api_init', function () {
             }
             unset( $cat_ref );
 
+            // ── Uitgeschakelde categorieën ───────────────────────────────
+            // Door de beheerder uitgezet via de toggle in het dashboard. Ze
+            // worden wél gecontroleerd (zodat hun uitzonderingen niet als
+            // stale gelden), maar tellen niet mee in score en tellingen.
+            $disabled_cats  = array_values( array_intersect( aspera_disabled_categories(), array_keys( $categories ) ) );
+            $disabled_index = array_flip( $disabled_cats );
+
             // ── Health score berekenen ────────────────────────────────────
             $total_deductions = 0;
             $category_scores  = [];
 
             foreach ( $categories as $cat_key => $cat_data ) {
+                if ( isset( $disabled_index[ $cat_key ] ) ) {
+                    $category_scores[ $cat_key ] = [
+                        'deductions'      => 0,
+                        'cap'             => $category_caps[ $cat_key ] ?? 10,
+                        'violation_count' => $cat_data['violation_count'],
+                        'disabled'        => true,
+                    ];
+                    continue;
+                }
                 if ( ! empty( $cat_data['error'] ) ) {
                     // Endpoint faalde — tel als cap (worst case)
                     $cap        = $category_caps[ $cat_key ] ?? 10;
@@ -13835,7 +13956,8 @@ add_action( 'rest_api_init', function () {
 
             // ── Severity summary (alleen actieve violations) ──────────────
             $severity_counts = [ 'critical' => 0, 'error' => 0, 'warning' => 0, 'observation' => 0 ];
-            foreach ( $categories as $cat_data ) {
+            foreach ( $categories as $cat_key => $cat_data ) {
+                if ( isset( $disabled_index[ $cat_key ] ) ) continue;
                 foreach ( $cat_data['violations'] as $v ) {
                     if ( $v['is_excepted'] ?? false ) continue;
                     $sev = $v['severity'] ?? 'warning';
@@ -13845,7 +13967,7 @@ add_action( 'rest_api_init', function () {
                 }
             }
 
-            $total_violations = array_sum( array_column( $categories, 'violation_count' ) );
+            $total_violations = array_sum( array_column( array_diff_key( $categories, $disabled_index ), 'violation_count' ) );
 
             // ── Token-efficiënt: strip violations als alles ok ────────────
             $categories_output = [];
@@ -13855,6 +13977,9 @@ add_action( 'rest_api_init', function () {
                     'violation_count' => $cat_data['violation_count'],
                     'deductions'      => $category_scores[ $cat_key ]['deductions'],
                 ];
+                if ( isset( $disabled_index[ $cat_key ] ) ) {
+                    $entry['disabled'] = true;
+                }
                 if ( ! empty( $cat_data['error'] ) ) {
                     $entry['error'] = $cat_data['error'];
                 }
@@ -13886,6 +14011,7 @@ add_action( 'rest_api_init', function () {
                 'total_violations'=> $total_violations,
                 'severity_counts' => $severity_counts,
                 'category_scores' => $category_scores,
+                'disabled_categories' => $disabled_cats,
             ] ), false );
             // Volledig snapshot met violations — gebruikt door dashboard widget
             update_option( 'aspera_audit_snapshot', wp_json_encode( $categories_output ), false );
@@ -13899,6 +14025,7 @@ add_action( 'rest_api_init', function () {
                 'category_scores'  => $category_scores,
                 'categories'       => $categories_output,
                 'not_applicable'   => $not_applicable,
+                'disabled_categories' => $disabled_cats,
                 'audit_date'       => $audit_date,
             ];
         },
