@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (WPBakery, ACF, headers, kleuren, navigatie, widgets, cache, theme-instellingen, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, shortcode-correcties).
- * Version: 3.31.1
+ * Version: 3.31.2
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '3.31.1' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '3.31.2' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -5408,6 +5408,8 @@ function aspera_dashboard_widget_render(): void {
         echo '</span>';
         echo '<span style="display:flex;align-items:center;gap:5px;">';
         echo '<span class="aspera-cat-badges" style="display:flex;align-items:center;gap:5px;">';
+        // Uitgeschakelde categorie: geen badges, de aantallen tellen niet mee
+        if ( ! $cat_disabled ) {
         if ( $active_count === 0 ) {
             echo '<span style="background:' . esc_attr( $badge_bg ) . ';color:#fff;border-radius:10px;padding:1px 8px;font-size:11px;font-weight:700;min-width:20px;text-align:center;">0</span>';
         } else {
@@ -5430,6 +5432,7 @@ function aspera_dashboard_widget_render(): void {
             $col  = $cd > 0 ? '#d63638' : '#00a32a';
             echo '<span style="background:' . $bg . ';color:' . $col . ';border-radius:10px;padding:1px 7px;font-size:11px;font-weight:700;" title="Verschil sinds vorige run">' . $sign . $cd . '</span>';
         }
+        } // end ! $cat_disabled
         echo '</span>'; // end badges
         $switch_title = $cat_enabled_setting
             ? 'Categorie telt mee in de score. Klik om uit te schakelen.'
