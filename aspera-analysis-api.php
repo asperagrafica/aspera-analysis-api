@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (WPBakery, ACF, headers, kleuren, navigatie, widgets, cache, theme-instellingen, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, shortcode-correcties).
- * Version: 3.31.2
+ * Version: 3.32.0
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '3.31.2' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '3.32.0' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -1696,6 +1696,43 @@ function aspera_impreza_installed(): bool {
  */
 function aspera_wpbakery_installed(): bool {
     return in_array( 'js_composer', aspera_get_plugin_slugs()['installed'], true );
+}
+
+/**
+ * Option-groepen die achterblijven nadat Impreza (en het meegeleverde WPBakery)
+ * van een site is verwijderd. Een groep geldt alleen als restant wanneer de
+ * bijbehorende installatiecheck false geeft. De patronen staan alleen hier:
+ * detectie en fix-hercontrole lezen beide deze functie, de fix neemt nooit
+ * patronen uit de POST-body aan.
+ */
+function aspera_impreza_leftover_option_groups(): array {
+    return [
+        'impreza'  => [
+            'label'     => 'Impreza / UpSolution Core',
+            'installed' => 'aspera_impreza_installed',
+            'patterns'  => [ 'us\\_%', 'usof\\_%', '\\_us\\_%', '\\_transient\\_us\\_%', '\\_transient\\_timeout\\_us\\_%', '\\_site\\_transient\\_us\\_%', 'Impreza\\_%', 'theme\\_mods\\_Impreza', 'theme\\_mods\\_Impreza-child' ],
+        ],
+        'wpbakery' => [
+            'label'     => 'WPBakery',
+            'installed' => 'aspera_wpbakery_installed',
+            'patterns'  => [ 'wpb\\_%', 'vc\\_%' ],
+        ],
+    ];
+}
+
+/**
+ * Option-namen van een restant-groep. Leeg wanneer de groep onbekend is of
+ * het thema/de plugin nog geïnstalleerd is.
+ */
+function aspera_impreza_leftover_options( string $group ): array {
+    global $wpdb;
+    $groups = aspera_impreza_leftover_option_groups();
+    if ( ! isset( $groups[ $group ] ) || call_user_func( $groups[ $group ]['installed'] ) ) return [];
+    $where = implode( ' OR ', array_fill( 0, count( $groups[ $group ]['patterns'] ), 'option_name LIKE %s' ) );
+    return $wpdb->get_col( $wpdb->prepare(
+        "SELECT option_name FROM {$wpdb->options} WHERE {$where} ORDER BY option_name",
+        $groups[ $group ]['patterns']
+    ) );
 }
 
 /**
@@ -4017,7 +4054,7 @@ add_action( 'wp_ajax_aspera_apply_fix', function () {
         'delete_taxonomy_backup',
         'delete_orphaned_taxonomy_and_posts', 'delete_orphaned_post_type_posts',
         'delete_orphaned_plugin_options', 'delete_orphaned_plugin_meta', 'delete_cptui_data',
-        'set_theme_option',
+        'set_theme_option', 'delete_impreza_leftover_options',
     ];
     if ( ! $action || ( ! $post_id && ! in_array( $action, $no_post_id_actions, true ) ) ) {
         wp_send_json_error( 'Ongeldige parameters.' );
@@ -4453,6 +4490,46 @@ add_action( 'wp_ajax_aspera_apply_fix', function () {
             wp_send_json_success( [ 'message' => $deleted . ' option(s) met prefix "' . $opt_prefix . '" verwijderd.' ] );
             break;
 
+        case 'delete_impreza_leftover_options':
+            global $wpdb;
+            $il_group  = sanitize_key( $_POST['group'] ?? '' );
+            $il_groups = aspera_impreza_leftover_option_groups();
+            if ( ! isset( $il_groups[ $il_group ] ) ) {
+                wp_send_json_error( 'Onbekende groep.' );
+            }
+            if ( call_user_func( $il_groups[ $il_group ]['installed'] ) ) {
+                wp_send_json_error( $il_groups[ $il_group ]['label'] . ' is weer geïnstalleerd: verwijdering geweigerd.' );
+            }
+            $il_names = aspera_impreza_leftover_options( $il_group );
+            if ( empty( $il_names ) ) {
+                wp_send_json_error( 'Geen restant-options meer gevonden.' );
+            }
+            // Vangnet: ruwe waarden + autoload vastleggen vóór verwijderen (max 2 MB).
+            $il_backup = [];
+            $il_size   = 0;
+            foreach ( $il_names as $il_name ) {
+                $il_row = $wpdb->get_row( $wpdb->prepare( "SELECT option_value, autoload FROM {$wpdb->options} WHERE option_name = %s", $il_name ) );
+                if ( ! $il_row ) continue;
+                $il_size += strlen( $il_row->option_value );
+                $il_backup[ $il_name ] = [ 'value' => $il_row->option_value, 'autoload' => $il_row->autoload ];
+            }
+            $il_backup_name = 'aspera_impreza_options_backup_' . $il_group;
+            $il_has_backup  = $il_size <= 2 * MB_IN_BYTES;
+            if ( $il_has_backup ) {
+                delete_option( $il_backup_name );
+                add_option( $il_backup_name, [ 'created' => current_time( 'mysql' ), 'options' => $il_backup ], '', false );
+            }
+            $il_deleted = 0;
+            foreach ( $il_names as $il_name ) {
+                if ( delete_option( $il_name ) ) $il_deleted++;
+            }
+            $il_msg = $il_deleted . ' van ' . count( $il_names ) . ' option(s) van ' . $il_groups[ $il_group ]['label'] . ' verwijderd.';
+            $il_msg .= $il_has_backup
+                ? ' Backup staat in option "' . $il_backup_name . '" (autoload uit); verwijder die na controle.'
+                : ' LET OP: geen backup gemaakt, de waarden samen zijn groter dan 2 MB.';
+            wp_send_json_success( [ 'message' => $il_msg ] );
+            break;
+
         case 'delete_orphaned_plugin_meta':
             global $wpdb;
             $meta_prefix = sanitize_text_field( $_POST['prefix'] ?? '' );
@@ -4663,7 +4740,7 @@ function aspera_get_rules_per_category(): array {
         'forms' => [ 'cform_inbound_disabled','missing_receiver_email','hardcoded_receiver_email','missing_button_text','hardcoded_button_text','empty_button_style','missing_success_message','hardcoded_success_message','missing_email_subject','missing_email_message','missing_field_list','missing_recaptcha','missing_email_field','wrong_email_field_type','empty_option_field' ],
         'plugins' => [ 'extra_plugin','maintenance_mode_active' ],
         'cpt' => [ 'missing_rest','default_icon','duplicate_icon','empty_labels','unexpected_supports','missing_title_support','nav_menus_no_frontend','cptui_leftover','cpt_slug_missing_suffix','cpt_can_export_enabled','plural_singular_identical' ],
-        'db_tables' => [ 'orphaned_table','unknown_table','orphaned_post_type','orphaned_plugin_options','orphaned_plugin_meta','wpo_schedule_disabled','wpo_schedule_wrong_interval','wpo_cleanup_task_missing' ],
+        'db_tables' => [ 'orphaned_table','unknown_table','orphaned_post_type','orphaned_plugin_options','impreza_leftover_options','orphaned_plugin_meta','wpo_schedule_disabled','wpo_schedule_wrong_interval','wpo_cleanup_task_missing' ],
         'css' => [ 'unused_css_class','wrong_css_prefix' ],
         'nav' => [ 'unused_nav_menu','broken_menu_reference','invalid_menu_name','mismatched_menu_placement','external_link_no_target_blank','page_not_in_menu','custom_menu_label' ],
         'wpb_modules' => [ 'wpb_post_custom_css','wpb_post_custom_js','wpb_module_active','beheerder_post_types_not_disabled' ],
@@ -4746,6 +4823,7 @@ function aspera_get_rule_context(): array {
         'wpo_cleanup_task_missing' => [ 'label' => 'WP-Optimize mist opschoontaken', 'explanation' => 'Een of meer van de vier standaardtaken staan niet aangevinkt: database optimize, clean post revisions, remove auto draft posts en remove expired transient options.', 'action' => 'Vink de ontbrekende taken aan in WP-Optimize onder Settings.' ],
         'unknown_table' => [ 'label' => 'Onbekende database-tabel', 'explanation' => 'Een tabel is niet herkend uit de Aspera-whitelist; mogelijk onbekende plugin of legacy.', 'action' => 'Onderzoek herkomst en classificeer (governed/orphaned).' ],
         'orphaned_post_type' => [ 'label' => 'Verweesde posts van inactief post-type', 'explanation' => 'Posts in een post-type dat niet meer geregistreerd is.', 'action' => 'Onderzoek herkomst; verwijderen of post-type herregistreren.' ],
+        'impreza_leftover_options' => [ 'label' => 'Impreza-restanten in options', 'explanation' => 'Impreza (of het meegeleverde WPBakery) is niet meer geïnstalleerd, maar de options ervan staan nog in de database. Ze worden niet meer gelezen; een deel laadt wel bij elke request mee (autoload).', 'action' => 'Verwijder de options met de fix-button. Vooraf wordt een backup in een eigen option gezet.' ],
         'orphaned_plugin_options' => [ 'label' => 'Options van inactieve plugin', 'explanation' => 'wp_options-rijen van een plugin die niet meer actief is.', 'action' => 'Beoordeel of options nog nodig (deactivatie tijdelijk?) en verwijder anders.' ],
         'orphaned_plugin_meta' => [ 'label' => 'Postmeta van inactieve plugin', 'explanation' => 'Postmeta-rijen van een plugin die niet meer actief is.', 'action' => 'Beoordeel en verwijder.' ],
         'orphaned_taxonomy' => [ 'label' => 'Verweesde taxonomy', 'explanation' => 'Een taxonomy is niet meer geregistreerd maar terms en relaties bestaan nog.', 'action' => 'Verwijder ongebruikte terms of herregistreer de taxonomy.' ],
@@ -5559,6 +5637,8 @@ function aspera_dashboard_widget_render(): void {
                                 echo (int) ( $fix['count'] ?? 0 ) . ' post(s) van type <code>' . esc_html( $fix['post_type'] ?? '' ) . '</code> verwijderen';
                             } elseif ( $fa === 'delete_orphaned_plugin_options' ) {
                                 echo (int) ( $fix['count'] ?? 0 ) . ' option(s) met prefix <code>' . esc_html( $fix['prefix'] ?? '' ) . '</code> verwijderen';
+                            } elseif ( $fa === 'delete_impreza_leftover_options' ) {
+                                echo (int) ( $fix['count'] ?? 0 ) . ' restant-option(s) van ' . esc_html( $fix['label'] ?? '' ) . ' verwijderen (met backup)';
                             } elseif ( $fa === 'delete_orphaned_plugin_meta' ) {
                                 echo (int) ( $fix['count'] ?? 0 ) . ' postmeta-rij(en) met prefix <code>' . esc_html( $fix['prefix'] ?? '' ) . '</code> verwijderen';
                             } elseif ( $fa === 'set_theme_option' ) {
@@ -6251,6 +6331,8 @@ function aspera_dashboard_widget_script(): void {
                     msg += fix.count + ' post(s) van type "' + fix.post_type + '" worden onomkeerbaar verwijderd (herkomst: ' + (fix.plugin_slug || 'onbekend') + ', plugin inactief).\n\nDeze actie is NIET terug te draaien.';
                 } else if (fix.action === 'delete_orphaned_plugin_options') {
                     msg += fix.count + ' option(s) met prefix "' + fix.prefix + '" worden verwijderd (herkomst: ' + (fix.plugin_slug || 'onbekend') + ', plugin inactief).';
+                } else if (fix.action === 'delete_impreza_leftover_options') {
+                    msg += fix.count + ' option(s) van ' + fix.label + ' worden verwijderd (thema/plugin niet meer geïnstalleerd).\n\nVooraf wordt een backup gemaakt in een eigen option, zodat de waarden met de hand terug te zetten zijn.';
                 } else if (fix.action === 'delete_orphaned_plugin_meta') {
                     msg += fix.count + ' postmeta-rij(en) met prefix "' + fix.prefix + '" worden verwijderd (herkomst: ' + (fix.plugin_slug || 'onbekend') + ', plugin inactief).';
                 } else if (fix.action === 'set_theme_option') {
@@ -9215,8 +9297,29 @@ add_action( 'rest_api_init', function () {
                 }
             }
 
+            // ── Impreza- en WPBakery-restanten — alleen als thema/plugin weg is ──
+            $impreza_leftovers = [];
+            foreach ( aspera_impreza_leftover_option_groups() as $group => $ginfo ) {
+                $names = aspera_impreza_leftover_options( $group );
+                if ( empty( $names ) ) continue;
+                $impreza_leftovers[] = [
+                    'group'        => $group,
+                    'label'        => $ginfo['label'],
+                    'count'        => count( $names ),
+                    'examples'     => array_slice( $names, 0, 5 ),
+                    'proposed_fix' => [
+                        'fixable' => true,
+                        'action'  => 'delete_impreza_leftover_options',
+                        'group'   => $group,
+                        'label'   => $ginfo['label'],
+                        'count'   => count( $names ),
+                    ],
+                ];
+            }
+
             return [
-                'status'              => empty( $orphaned ) && empty( $unknown ) && empty( $orphaned_post_types ) && empty( $orphaned_options ) && empty( $orphaned_meta ) && empty( $wpo ) ? 'ok' : 'issues_found',
+                'status'              => empty( $orphaned ) && empty( $unknown ) && empty( $orphaned_post_types ) && empty( $orphaned_options ) && empty( $orphaned_meta ) && empty( $wpo ) && empty( $impreza_leftovers ) ? 'ok' : 'issues_found',
+                'impreza_leftover_options' => $impreza_leftovers,
                 'orphaned_tables'     => $orphaned,
                 'unknown_tables'      => $unknown,
                 'orphaned_post_types' => $orphaned_post_types,
@@ -9229,6 +9332,7 @@ add_action( 'rest_api_init', function () {
                     'orphaned_post_types' => count( $orphaned_post_types ),
                     'orphaned_options'    => count( $orphaned_options ),
                     'orphaned_meta'       => count( $orphaned_meta ),
+                    'impreza_leftover_options' => count( $impreza_leftovers ),
                     'wp_optimize'         => count( $wpo ),
                 ],
             ];
@@ -12189,6 +12293,7 @@ add_action( 'rest_api_init', function () {
                 'unknown_table'               => 'observation',
                 'orphaned_post_type'          => 'warning',
                 'orphaned_plugin_options'     => 'warning',
+                'impreza_leftover_options'    => 'warning',
                 'orphaned_plugin_meta'        => 'warning',
                 'wpo_schedule_disabled'       => 'warning',
                 'wpo_schedule_wrong_interval' => 'warning',
@@ -12698,6 +12803,14 @@ add_action( 'rest_api_init', function () {
                     if ( isset( $oo['proposed_fix'] ) ) $entry['proposed_fix'] = $oo['proposed_fix'];
                     $db_violations[] = $entry;
                 }
+                foreach ( $db['impreza_leftover_options'] ?? [] as $il ) {
+                    $db_violations[] = [
+                        'rule'         => 'impreza_leftover_options',
+                        'severity'     => 'warning',
+                        'detail'       => $il['label'] . ': ' . $il['count'] . ' option(s), o.a. ' . implode( ', ', $il['examples'] ),
+                        'proposed_fix' => $il['proposed_fix'],
+                    ];
+                }
                 foreach ( $db['orphaned_meta'] ?? [] as $om ) {
                     $entry = [
                         'rule'     => 'orphaned_plugin_meta',
@@ -13183,7 +13296,9 @@ add_action( 'rest_api_init', function () {
                    AND post_content LIKE '%us_cform%'
                    AND post_content LIKE '%reCAPTCHA%'"
             );
-            if ( $form_with_recaptcha_count > 0 ) {
+            // Alleen met Impreza: zonder het thema is usof_options_Impreza een restant
+            // (gemeld via impreza_leftover_options in db_tables), geen configuratie.
+            if ( $has_impreza && $form_with_recaptcha_count > 0 ) {
                 $usof_raw     = get_option( 'usof_options_Impreza', [] );
                 $usof_options = is_array( $usof_raw ) ? $usof_raw : ( is_string( $usof_raw ) ? maybe_unserialize( $usof_raw ) : [] );
                 if ( ! is_array( $usof_options ) ) { $usof_options = []; }
@@ -13207,7 +13322,7 @@ add_action( 'rest_api_init', function () {
             // Framework theme options (Theme Options > Advanced) — vaste standaard
             $adv_raw  = get_option( 'usof_options_Impreza', [] );
             $adv_opts = is_array( $adv_raw ) ? $adv_raw : ( is_string( $adv_raw ) ? maybe_unserialize( $adv_raw ) : [] );
-            if ( is_array( $adv_opts ) && ! empty( $adv_opts ) ) {
+            if ( $has_impreza && is_array( $adv_opts ) && ! empty( $adv_opts ) ) {
 
                 // optimize_assets — moet aan staan (framework-default 1)
                 if ( ( $adv_opts['optimize_assets'] ?? 0 ) != 1 ) {
