@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (WPBakery, ACF, headers, kleuren, navigatie, widgets, cache, theme-instellingen, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, shortcode-correcties).
- * Version: 3.31.0
+ * Version: 3.31.1
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '3.31.0' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '3.31.1' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -2830,8 +2830,8 @@ function aspera_get_audit_delta( array $current ): ?array {
         array_keys( $prev['category_scores'] ?? [] )
     ) );
     foreach ( $all_cats as $c ) {
-        $cur_v = (int) ( $current['category_scores'][ $c ]['violations'] ?? 0 );
-        $pre_v = (int) ( $prev['category_scores'][ $c ]['violations'] ?? 0 );
+        $cur_v = (int) ( $current['category_scores'][ $c ]['violation_count'] ?? 0 );
+        $pre_v = (int) ( $prev['category_scores'][ $c ]['violation_count'] ?? 0 );
         $diff  = $cur_v - $pre_v;
         if ( $diff !== 0 ) $cat_diffs[ $c ] = $diff;
     }
