@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (WPBakery, ACF, headers, kleuren, navigatie, widgets, cache, theme-instellingen, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, shortcode-correcties).
- * Version: 3.32.0
+ * Version: 3.32.1
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '3.32.0' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '3.32.1' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -6178,6 +6178,7 @@ function aspera_dashboard_widget_script(): void {
                     if (f.fix.plugin_slug) body += '&plugin_slug=' + encodeURIComponent(f.fix.plugin_slug);
                     if (f.fix.post_type) body += '&post_type=' + encodeURIComponent(f.fix.post_type);
                     if (f.fix.prefix) body += '&prefix=' + encodeURIComponent(f.fix.prefix);
+                    if (f.fix.group) body += '&group=' + encodeURIComponent(f.fix.group);
                     if (f.fix.element) body += '&element=' + encodeURIComponent(f.fix.element);
                     if (f.fix.attribute) body += '&attribute=' + encodeURIComponent(f.fix.attribute);
                     if (f.fix.value !== undefined) body += '&value=' + encodeURIComponent(f.fix.value);
@@ -6362,6 +6363,7 @@ function aspera_dashboard_widget_script(): void {
                 if (fix.field_key) body += '&field_key=' + encodeURIComponent(fix.field_key);
                 if (fix.post_type) body += '&post_type=' + encodeURIComponent(fix.post_type);
                 if (fix.prefix) body += '&prefix=' + encodeURIComponent(fix.prefix);
+                if (fix.group) body += '&group=' + encodeURIComponent(fix.group);
                 if (fix.element) body += '&element=' + encodeURIComponent(fix.element);
                 if (fix.attribute) body += '&attribute=' + encodeURIComponent(fix.attribute);
                 if (fix.value !== undefined) body += '&value=' + encodeURIComponent(fix.value);
