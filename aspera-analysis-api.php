@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.1.1
+ * Version: 4.1.2
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.1.1' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.1.2' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -671,12 +671,6 @@ function aspera_security_rules(): array {
             'label' => 'Thema valt buiten de file change detection',
             'explanation' => 'AIOS behandelt elke uitsluiting als stuk tekst ergens in het pad. Een uitsluiting of een genegeerd bestandstype raakt hier het actieve thema, zodat wijzigingen daarin niet gemeld worden.',
             'action' => 'AIOS > Scanner > File change detection > de genoemde uitsluiting of het bestandstype verwijderen.',
-        ],
-        'security_fcd_change_detected' => [
-            'severity' => 'warning', 'tab' => 'aiowpsec_filescan&tab=file-change-detect',
-            'label' => 'AIOS meldt gewijzigde bestanden',
-            'explanation' => 'De laatste scan heeft gewijzigde, nieuwe of verwijderde bestanden gevonden die nog niet bekeken zijn.',
-            'action' => 'AIOS > Scanner > resultaten bekijken. Eigen wijziging: Scan now voor een nieuwe nulmeting. Onbekende wijziging: bestand vergelijken met de bron.',
         ],
     ];
 }
@@ -7484,7 +7478,7 @@ add_action( 'rest_api_init', function () {
                     }
 
                     // File change detection is niet verplicht; alleen als de scan aan staat:
-                    // interval, mail, bereik en openstaande meldingen.
+                    // interval, mail en bereik. Gevonden wijzigingen worden bewust niet gemeld.
                     if ( $aios_on( 'aiowps_enable_automated_fcd_scan' ) ) {
                         $fcd_freq  = max( 1, abs( (int) ( $aios_cfg['aiowps_fcd_scan_frequency'] ?? 4 ) ) );
                         $fcd_unit  = (string) ( $aios_cfg['aiowps_fcd_scan_interval'] ?? '2' ); // 0 uren, 1 dagen, 2 weken
@@ -7518,11 +7512,6 @@ add_action( 'rest_api_init', function () {
                             if ( $bad_types ) {
                                 $sec_add( 'security_fcd_theme_excluded', 'Genegeerde bestandstypen: ' . implode( ', ', $bad_types ) );
                             }
-                        }
-
-                        if ( ! empty( $aios_cfg['aiowps_fcds_change_detected'] ) ) {
-                            $last_scan = (int) ( $aios_cfg['aiowps_last_fcd_scan_time'] ?? 0 );
-                            $sec_add( 'security_fcd_change_detected', 'Wijzigingen gevonden bij de scan' . ( $last_scan ? ' van ' . wp_date( 'Y-m-d H:i', $last_scan ) : '' ) );
                         }
                     }
                 }
