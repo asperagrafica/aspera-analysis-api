@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.1.0
+ * Version: 4.1.1
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.1.0' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.1.1' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -653,12 +653,6 @@ function aspera_security_rules(): array {
             'label' => 'AIOS-firewallconfig niet leesbaar',
             'explanation' => 'De PHP-firewallinstellingen van AIOS staan in uploads/aios/firewall-rules/settings.php. Dat bestand ontbreekt of is niet te lezen, waardoor de firewall-onderdelen van de baseline niet te controleren zijn.',
             'action' => 'AIOS > Firewall openen en de instellingen een keer opslaan, zodat AIOS het bestand opnieuw schrijft.',
-        ],
-        'security_fcd_disabled' => [
-            'severity' => 'critical', 'keys' => [ 'aiowps_enable_automated_fcd_scan' ], 'tab' => 'aiowpsec_filescan&tab=file-change-detect',
-            'label' => 'File change detection uit',
-            'explanation' => 'Zonder automatische scan valt een gewijzigd of toegevoegd bestand in het thema, de root of uploads niemand op.',
-            'action' => 'AIOS > Scanner > File change detection > automatische scan aan (minimaal wekelijks, met mail), volgens de Aspera-standaard.',
         ],
         'security_fcd_interval_too_long' => [
             'severity' => 'warning', 'tab' => 'aiowpsec_filescan&tab=file-change-detect',
@@ -7489,7 +7483,8 @@ add_action( 'rest_api_init', function () {
                         }
                     }
 
-                    // File change detection: interval, mail, bereik en openstaande meldingen.
+                    // File change detection is niet verplicht; alleen als de scan aan staat:
+                    // interval, mail, bereik en openstaande meldingen.
                     if ( $aios_on( 'aiowps_enable_automated_fcd_scan' ) ) {
                         $fcd_freq  = max( 1, abs( (int) ( $aios_cfg['aiowps_fcd_scan_frequency'] ?? 4 ) ) );
                         $fcd_unit  = (string) ( $aios_cfg['aiowps_fcd_scan_interval'] ?? '2' ); // 0 uren, 1 dagen, 2 weken
