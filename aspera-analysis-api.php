@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: AsperAi Site Tools
- * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (WPBakery, ACF, headers, kleuren, navigatie, widgets, cache, theme-instellingen, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, shortcode-correcties).
- * Version: 3.32.1
+ * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (ACF, plugins, navigatie, widgets, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
+ * Version: 4.0.0
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '3.32.1' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.0.0' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -113,287 +113,9 @@ function aspera_host_is_subdomain(): bool {
 }
 
 /**
- * ─── Impreza licentie-contract ───────────────────────────────────────────────
- * De Impreza-specifieke optienamen van de licentiecontrole op één plek.
- * Geverifieerd tegen Impreza 9.2 (`common/admin/functions/about.php`).
- * Wijzigt UpSolution de optienamen, dan is dit blok het enige dat aangepast
- * hoeft te worden.
- */
-const ASPERA_US_LICENSE = [
-    'verified_against' => 'Impreza 9.2',
-    'option_active'    => 'us_license_activated',
-    'option_dev'       => 'us_license_dev_activated',
-];
-
-/**
- * ─── Uitzonderingen op empty_style_attr ──────────────────────────────────────
- * De regel `empty_style_attr` flagt attributen die op `_style` eindigen en leeg
- * zijn, omdat een leeg stijlobject-attribuut betekent dat de gekozen stijl uit
- * het framework is verdwenen. Niet elk `*_style` attribuut is echter een
- * verwijzing naar een stijlobject.
- *
- * `font_style` is een legacy typografie-attribuut dat de CSS-property
- * `font-style` (normal/italic) droeg. us-core migreert het naar
- * `css.default.font-style`, maar uitsluitend wanneer het gevuld is
- * (`migrations/Impreza/us_migration_7_0.php:823` — `if ( ! empty( ... ) )`).
- * Een leeg `font_style=""` blijft daardoor per definitie achter na migratie en
- * is niet meer opruimbaar via de editor: het huidige element-schema
- * (`config/elements/post_date.php`) kent de parameter niet meer, dus er is geen
- * control voor. Flaggen levert een melding op die niemand kan oplossen.
- *
- * Geverifieerd tegen us-core 9.2.2: geen enkele parameter in `config/` heet
- * `font_style`; alle overige `*_style` parameters (btn_style, text_style,
- * us_field_style, …) zijn wél stijlobject-selectors en blijven dus gevlagd.
- */
-const ASPERA_EMPTY_STYLE_ATTR_EXCEPTIONS = [
-    'verified_against' => 'us-core 9.2.2',
-    'attributes'       => [ 'font_style' ],
-];
-
-/**
- * Leest de lokale activatiestaat van de Impreza-licentie.
- *
- * Uitsluitend de eigen options van het framework: geactiveerd, als
- * dev-licentie geactiveerd, of geen van beide. Let op dat het framework de
- * options bij deactivatie verwijdert in plaats van op 0 te zetten.
- *
- * Bewust géén verificatie bij de licentieserver. Tot v3.20.1 deed de plugin dat
- * wel, met een lokale domein-baseline ernaast, om een licentie te betrappen die
- * na een migratie nog aan het oude domein hing. Die constructie kostte meer dan
- * ze opleverde: elk antwoord dat niet exact status 1 was gold als
- * domein-mismatch — ook bij rate limiting of een tijdelijke storing — en het
- * oordeel werd twaalf uur gecachet, zodat een geslaagde heractivatie pas de
- * volgende dag zichtbaar werd. Te veel omwegen voor een niche-geval; het
- * framework hervalideert zelf zodra de licentiepagina geopend wordt.
- *
- * @return array{status:string,dev:bool,domain:string}
- *   status: 'active' | 'dev' | 'inactive'
- */
-function aspera_impreza_license_state(): array {
-    $active = get_option( ASPERA_US_LICENSE['option_active'] );
-    $dev    = get_option( ASPERA_US_LICENSE['option_dev'] );
-
-    return [
-        'status' => ! empty( $dev )
-            ? 'dev'
-            : ( ! empty( $active ) ? 'active' : 'inactive' ),
-        'dev'    => (bool) $dev,
-        'domain' => (string) wp_parse_url( site_url(), PHP_URL_HOST ),
-    ];
-}
-
-/**
- * Request-level cache voor file_get_contents op theme-CSS bestanden.
- * `/site/audit` roept meerdere endpoints aan die elk style.css/custom.css
- * inlezen — deze helper voorkomt dat de file binnen één request meerdere
- * keren van disk wordt gelezen. Cache-key bevat mtime zodat een file_put_contents
- * op hetzelfde pad (bv. /colors/migrate) de cache binnen dezelfde FPM-worker
- * automatisch invalideert.
- */
-function aspera_read_css_cached( string $path ): string {
-    static $cache = [];
-    $mtime = file_exists( $path ) ? filemtime( $path ) : 0;
-    $key   = $path . '|' . $mtime;
-    if ( array_key_exists( $key, $cache ) ) {
-        return $cache[ $key ];
-    }
-    $cache[ $key ] = $mtime ? (string) file_get_contents( $path ) : '';
-    return $cache[ $key ];
-}
-
-/**
- * Bouwt eenmalig per request een map veldnaam → veldtype van alle bestaande ACF-velden.
- *
- * Bron 1: acf-field posts in de database (velden aangemaakt via de ACF-UI).
- * Bron 2: lokaal geregistreerde velden (acf_add_local_field_group of JSON-sync), voor
- * zover ACF geladen is. Zonder bron 2 zou een site die velden in PHP registreert elke
- * veldverwijzing als onbekend zien.
- *
- * Uit te breiden per site via de filter 'aspera_known_acf_fields' (map naam => type),
- * bedoeld voor velden die geen van beide bronnen kent.
- */
-function aspera_acf_field_map(): array {
-    static $map = null;
-    if ( $map !== null ) return $map;
-
-    global $wpdb;
-    $rows = $wpdb->get_results(
-        "SELECT post_excerpt AS slug, post_content AS content
-         FROM {$wpdb->posts}
-         WHERE post_type = 'acf-field' AND post_status = 'publish'"
-    );
-    $map = [];
-    foreach ( $rows as $row ) {
-        if ( $row->slug === '' || isset( $map[ $row->slug ] ) ) continue;
-        $data = maybe_unserialize( $row->content );
-        if ( is_array( $data ) && isset( $data['type'] ) ) {
-            $map[ $row->slug ] = $data['type'];
-        }
-    }
-
-    if ( function_exists( 'acf_get_local_fields' ) ) {
-        foreach ( (array) acf_get_local_fields() as $field ) {
-            $name = $field['name'] ?? '';
-            if ( $name === '' || isset( $map[ $name ] ) ) continue;
-            $map[ $name ] = $field['type'] ?? 'unknown';
-        }
-    }
-
-    $map = (array) apply_filters( 'aspera_known_acf_fields', $map );
-    return $map;
-}
-
-/**
  * Geeft het ACF veldtype terug voor een gegeven veldslug.
  * Geeft null terug als de slug niet gevonden wordt.
  */
-/**
- * Elementen die de responsive-opties uit us-core laden EN de breakpoint-params
- * daadwerkelijk tonen. De vier carousel-varianten laden dezelfde config maar
- * sluiten deze params uit via `exclude_for_carousel`.
- *
- * Het kolomaantal speelt geen rol meer: v3.20.0 leidde de verwachte kolommen per
- * breakpoint af uit `columns`, maar dat is een ontwerpkeuze van de bouwer en geen
- * norm (zie `aspera_responsive_expected()`). Alleen de breekpunten zelf worden
- * nog getoetst, en die zijn voor elk element gelijk.
- * Bron: us-core config/elements_responsive_options.php + config/elements/*.php
- */
-const ASPERA_RESPONSIVE_LIST_TAGS = [
-    'us_post_list',
-    'us_product_list',
-    'us_user_list',
-    'us_term_list',
-    'us_grid',
-];
-
-/**
- * Welke theme-optie bij welk breakpoint-slot hoort. Alleen voor de detail-tekst
- * van `responsive_breakpoint_width_mismatch`, zodat de melding benoemt waarnaar
- * de waarde zich hoort te richten in plaats van alleen een getal te noemen.
- */
-const ASPERA_RESPONSIVE_SLOT_LABELS = [
-    1 => 'laptops screen width',
-    2 => 'tablets screen width',
-    3 => 'mobiles screen width',
-];
-
-/**
- * ─── Tekstparameters zonder dynamic-value ondersteuning ──────────────────────
- * Elementen waarvan us-core de tekstparameter niet als dynamic value aanbiedt:
- * de editor toont er geen veldkiezer bij, dus een ACF-koppeling is er niet te
- * leggen en de tekst kán alleen hardcoded. `hardcoded_text` zou dat als warning
- * melden zonder dat er iets aan te doen valt; deze lijst degradeert de melding
- * naar `hardcoded_text_no_dynamic_support` (observation), zodat de plek zichtbaar
- * blijft en alsnog omgezet kan worden zodra het framework de koppeling toestaat.
- *
- * Criterium, te controleren bij elke us-core update: de parameter mist
- * `dynamic_values` in `config/elements/<element>.php`. Vergelijk us_btn `label`,
- * dat `'dynamic_values' => TRUE` draagt en dus wél gekoppeld hoort te zijn.
- */
-const ASPERA_NO_DYNAMIC_TEXT_PARAMS = [
-    'verified_against' => 'us-core 9.2.2',
-    'params'           => [
-        'us_list_search'         => [ 'text' ],
-        'us_list_result_counter' => [ 'text' ],
-    ],
-];
-
-/**
- * De Aspera-standaard voor de drie breakpoint-slots van een lijst-element: de
- * breedtes uit de theme options, zodat een lijst op dezelfde schermbreedtes
- * breekt als de rest van de site.
- *
- * Uitsluitend breedtes. v3.20.0 toetste ook het kolomaantal per slot en leidde de
- * verwachting af uit `columns` (min(3,…) / min(2,…) / 1), maar die desktopwaarde
- * is een ontwerpkeuze en geen norm: een lijst die op desktop bewust één kolom
- * breed is, mag op laptops alsnog drie kolommen tonen. De regel meldde dat als
- * afwijking en de fix-knop zou de bewuste reeks hebben platgeslagen. Sinds
- * v3.21.0 blijven de kolom-attributen daarom onaangeroerd.
- *
- * @return array<int,int> Verwachte breedte in px, geïndexeerd op slot 1..3.
- */
-function aspera_responsive_expected( array $bp_theme ): array {
-    return [
-        1 => $bp_theme['laptops'],
-        2 => $bp_theme['tablets'],
-        3 => $bp_theme['mobiles'],
-    ];
-}
-
-/**
- * Ruwe breakpoint-breedte -> px als int, null wanneer het breakpoint UIT staat,
- * false bij onzin ("px", "pxpx").
- *
- * "Uit" heeft drie verschijningsvormen: attribuut afwezig, lege waarde, of "0px".
- * Die laatste is geen randgeval maar de normale uit-stand: de control is een slider
- * met een minimum, dus de gebruiker kan het veld niet leegmaken en zet hem op 0 om
- * het breakpoint niet te gebruiken.
- *
- * Staat als losse functie en niet als closure in de scanner, zodat de fix-action
- * hetzelfde criterium hanteert als de detectie (zie handboek sectie 8).
- *
- * @return int|null|false
- */
-function aspera_responsive_px( $raw ) {
-    if ( $raw === null ) {
-        return null;
-    }
-    $raw = trim( (string) $raw );
-    if ( $raw === '' ) {
-        return null;
-    }
-    if ( ! preg_match( '/^(\d+)px$/', $raw, $m ) ) {
-        return false;
-    }
-    return (int) $m[1] === 0 ? null : (int) $m[1];
-}
-
-/**
- * Zet één attribuut in een shortcode-openingstag: vervangt de waarde wanneer het
- * attribuut al bestaat, en voegt het anders toe vlak voor de sluitende bracket.
- * Alle overige attributen en hun volgorde blijven ongemoeid.
- */
-function aspera_sc_set_attr( string $sc, string $name, string $value ): string {
-    $pattern = '/\b' . preg_quote( $name, '/' ) . '="[^"]*"/';
-    if ( preg_match( $pattern, $sc ) ) {
-        return preg_replace( $pattern, $name . '="' . $value . '"', $sc, 1 );
-    }
-    return rtrim( substr( $sc, 0, -1 ) ) . ' ' . $name . '="' . $value . '"]';
-}
-
-/**
- * Laptops-, tablets- en mobiles-breakpoint uit de Impreza theme options, in px.
- *
- * Retourneert null wanneer de theme options ontbreken of onbruikbaar zijn. De
- * aanroeper slaat de validatie dan over: zonder referentiewaarde is er geen
- * verwachting te stellen en is zwijgen beter dan onjuist melden. Alle drie de
- * waarden zijn vereist; ontbreekt er een, dan is de verwachting voor het
- * bijbehorende slot niet te stellen en vervalt de hele regel.
- */
-function aspera_theme_breakpoints(): ?array {
-    static $cached = false;
-    if ( $cached !== false ) {
-        return $cached;
-    }
-    $opts = get_option( 'usof_options_Impreza', [] );
-    if ( ! is_array( $opts )
-        || ! isset( $opts['laptops_breakpoint'], $opts['tablets_breakpoint'], $opts['mobiles_breakpoint'] ) ) {
-        return $cached = null;
-    }
-    $laptops = (int) $opts['laptops_breakpoint'];
-    $tablets = (int) $opts['tablets_breakpoint'];
-    $mobiles = (int) $opts['mobiles_breakpoint'];
-    if ( $laptops <= 0 || $tablets <= 0 || $mobiles <= 0 ) {
-        return $cached = null;
-    }
-    return $cached = [ 'laptops' => $laptops, 'tablets' => $tablets, 'mobiles' => $mobiles ];
-}
-
-function aspera_acf_field_type( string $slug ): ?string {
-    $key = preg_replace( '#^option\|#', '', $slug );
-    return aspera_acf_field_map()[ $key ] ?? null;
-}
-
 /**
  * Bepaalt of een postmeta-key legitiem hoort bij het ACF-veld waarnaar zijn
  * _-referentie wijst.
@@ -405,7 +127,8 @@ function aspera_acf_field_type( string $slug ): ?string {
  *
  * Top-level veld: de meta-key moet exact gelijk zijn aan de veldslug.
  * Subveld van een repeater of flexible content: ACF slaat elke rij op als
- * {parent_slug}_{index}_{child_slug}, recursief bij nesting. Het verwachte patroon
+ * {parent_slug}_{index}_{child_slug}, recursief bij nesting. Subveld van een
+ * groepsveld: {parent_slug}_{child_slug}, zonder index. Het verwachte patroon
  * wordt opgebouwd uit de werkelijke parent-keten van het veld en niet uit een losse
  * regex, zodat een afwijkende naam niet toevallig als rij-key wordt gelezen.
  *
@@ -437,20 +160,16 @@ function aspera_acf_meta_key_matches_field( string $meta_key, array $field, arra
         if ( $parent_slug === '' ) {
             return false;
         }
-        array_unshift( $chain, $parent_slug );
+        // Een groepsveld slaat subvelden op als {parent}_{child}, zonder rij-index.
+        $glue = ( $cursor['field_type'] ?? '' ) === 'group' ? '_' : '_\d+_';
+        array_unshift( $chain, preg_quote( $parent_slug, '/' ) . $glue );
     }
 
     if ( empty( $chain ) ) {
         return false;
     }
 
-    $parts   = array_map(
-        static function ( $s ) {
-            return preg_quote( (string) $s, '/' );
-        },
-        array_merge( $chain, [ $slug ] )
-    );
-    $pattern = '/^' . implode( '_\d+_', $parts ) . '$/';
+    $pattern = '/^' . implode( '', $chain ) . preg_quote( $slug, '/' ) . '$/';
 
     return (bool) preg_match( $pattern, $meta_key );
 }
@@ -475,7 +194,7 @@ function aspera_acf_active_fields(): array {
 
     global $wpdb;
     $rows = (array) $wpdb->get_results(
-        "SELECT ID, post_parent, post_name AS field_key, post_excerpt AS field_slug
+        "SELECT ID, post_parent, post_name AS field_key, post_excerpt AS field_slug, post_content
          FROM {$wpdb->posts}
          WHERE post_type = 'acf-field'
            AND post_status = 'publish'
@@ -484,6 +203,12 @@ function aspera_acf_active_fields(): array {
     );
 
     $key_to_id = [];
+    foreach ( $rows as &$row_ref ) {
+        $config = maybe_unserialize( $row_ref['post_content'] );
+        $row_ref['field_type'] = is_array( $config ) ? (string) ( $config['type'] ?? '' ) : '';
+        unset( $row_ref['post_content'] );
+    }
+    unset( $row_ref );
     foreach ( $rows as $row ) {
         if ( ! empty( $row['field_key'] ) ) {
             $key_to_id[ $row['field_key'] ] = (int) $row['ID'];
@@ -506,6 +231,7 @@ function aspera_acf_active_fields(): array {
                 'post_parent' => is_string( $parent ) ? ( $key_to_id[ $parent ] ?? 0 ) : 0,
                 'field_key'   => (string) $field['key'],
                 'field_slug'  => (string) ( $field['name'] ?? '' ),
+                'field_type'  => (string) ( $field['type'] ?? '' ),
             ];
         }
     }
@@ -540,1113 +266,6 @@ function aspera_acf_active_options_page_slugs(): array {
 }
 
 /**
- * Bepaalt de inhoudelijke rol van één vc_column_inner-body.
- *
- * Retourneert:
- *   'image' — eerste inhoudelijke element is media en de kolom bevat geen tekst
- *   'text'  — kolom bevat tekst en geen media
- *   'mixed' — kolom bevat zowel media als tekst
- *   'empty' — geen van beide
- *
- * Knoppen (us_btn), separators en overige elementen zijn neutraal: zij bepalen de
- * rol niet. Media wordt herkend aan us_image en aan us_post_custom_field met een
- * ACF-veldtype image of gallery.
- */
-function aspera_wpb_column_kind( string $col_body ): string {
-    $text_tags = [ 'us_text', 'vc_column_text', 'us_post_title', 'us_post_content' ];
-
-    $has_media   = false;
-    $has_text    = false;
-    $media_first = false;
-    $seen_first  = false;
-
-    preg_match_all( '/\[(\w+)((?:"[^"]*"|\'[^\']*\'|[^\]])*)\]/', $col_body, $els, PREG_SET_ORDER );
-
-    foreach ( $els as $el ) {
-        $tag     = $el[1];
-        $is_media = false;
-        $is_text  = false;
-
-        if ( $tag === 'us_image' ) {
-            $is_media = true;
-        } elseif ( $tag === 'us_post_custom_field' ) {
-            preg_match( '/\bkey="([^"]+)"/', $el[2], $key_match );
-            $type = aspera_acf_field_type( $key_match[1] ?? '' );
-            if ( in_array( $type, [ 'image', 'gallery' ], true ) ) {
-                $is_media = true;
-            } else {
-                $is_text = true;
-            }
-        } elseif ( in_array( $tag, $text_tags, true ) ) {
-            $is_text = true;
-        }
-
-        if ( ! $is_media && ! $is_text ) {
-            continue; // neutraal element: telt niet mee voor de kolomrol
-        }
-        if ( ! $seen_first ) {
-            $seen_first  = true;
-            $media_first = $is_media;
-        }
-        $has_media = $has_media || $is_media;
-        $has_text  = $has_text || $is_text;
-    }
-
-    if ( $has_media && $has_text ) return 'mixed';
-    if ( $has_media && $media_first ) return 'image';
-    if ( $has_text ) return 'text';
-    return $has_media ? 'image' : 'empty';
-}
-
-/**
- * De theme-brede standaard voor Row Vertical Indents (us-core theme-option 'row_height').
- * Ontbreekt de option, dan hanteert us-core zelf 'medium' als std
- * (config/theme-options/layout.php), dus die waarde is hier de expliciete fallback:
- * een lege option betekent M, niet "geen default".
- */
-function aspera_us_row_height_default(): string {
-    static $default = null;
-    if ( $default !== null ) return $default;
-    $opts    = get_option( 'usof_options_Impreza', [] );
-    $value   = is_array( $opts ) && isset( $opts['row_height'] ) ? (string) $opts['row_height'] : '';
-    $default = ( $value !== '' ) ? $value : 'medium';
-    return $default;
-}
-
-/**
- * Valideert de WPBakery shortcodes van één post op beleidsschendingen.
- * Geeft een array terug met 'violations' en 'shortcode_count'.
- * Wordt gebruikt door zowel /wpb/validate/{id} als /wpb/validate/all.
- */
-function aspera_wpb_validate_post( WP_Post $post ): array {
-
-    $content   = get_post_field( 'post_content', $post->ID, 'raw' );
-    $post_type = $post->post_type;
-
-    // Hardcoded tekst alleen controleren in template post types
-    $check_text = in_array( $post_type, [ 'us_content_template', 'us_page_block' ], true );
-
-    preg_match_all( '/\[(\w+)((?:"[^"]*"|\'[^\']*\'|[^\]])*)\]/', $content, $matches, PREG_SET_ORDER );
-
-    // Pre-pass: tel siblings per container voor us_page_block parent_row controle.
-    $container_tags_list = [ 'vc_row', 'vc_column', 'vc_row_inner', 'vc_column_inner' ];
-    $cstack              = [];
-    $pb_sibling          = [];
-
-    preg_match_all( '/\[(\/?[\w]+)((?:"[^"]*"|\'[^\']*\'|[^\]])*)\]/', $content, $all_sc, PREG_SET_ORDER );
-
-    foreach ( $all_sc as $sc ) {
-        $raw_tag    = $sc[1];
-        $sc_attrs   = trim( $sc[2] );
-        $is_closing = ( $raw_tag[0] === '/' );
-        $clean_tag  = $is_closing ? substr( $raw_tag, 1 ) : $raw_tag;
-
-        if ( $is_closing && in_array( $clean_tag, $container_tags_list, true ) ) {
-            if ( ! empty( $cstack ) ) {
-                $finished = array_pop( $cstack );
-                foreach ( $finished['pb_attrs'] as $pb_key ) {
-                    $pb_sibling[ $pb_key ] = $finished['count'];
-                }
-            }
-        } elseif ( ! $is_closing && in_array( $clean_tag, $container_tags_list, true ) ) {
-            $cstack[] = [ 'count' => 0, 'pb_attrs' => [] ];
-        } elseif ( ! $is_closing && ! empty( $cstack ) ) {
-            $top = count( $cstack ) - 1;
-            $cstack[ $top ]['count']++;
-            if ( $clean_tag === 'us_page_block' ) {
-                $cstack[ $top ]['pb_attrs'][] = $sc_attrs;
-            }
-        }
-    }
-
-    $violations = [];
-
-    // Pre-pass: vc_row_inner columns_reverse controle.
-    // Regel: kolom 1 is een pure beeldkolom én kolom 2 een tekstkolom → columns_reverse="1" verplicht.
-    //        elke andere kolomcombinatie → columns_reverse mag niet voorkomen; het attribuut heeft daar
-    //        geen effect op de beeld/tekst-stapeling (bv. beeld én tekst in dezelfde kolom).
-    preg_match_all( '/\[vc_row_inner([^\]]*)\](.*?)\[\/vc_row_inner\]/s', $content, $ri_blocks, PREG_SET_ORDER );
-    foreach ( $ri_blocks as $ri ) {
-        $ri_attrs  = $ri[1];
-        $ri_body   = $ri[2];
-        $cr        = (bool) preg_match( '/\bcolumns_reverse="1"/', $ri_attrs );
-        $snippet   = '[vc_row_inner' . substr( trim( $ri_attrs ), 0, 60 ) . '…]';
-        $ri_open   = '[vc_row_inner' . $ri_attrs . ']';
-
-        $ri_pos    = strpos( $content, $ri[0] );
-        $ri_row    = preg_match_all( '/\[vc_row[\s\]]/', substr( $content, 0, $ri_pos ) );
-        $ri_el_id  = '';
-        if ( preg_match( '/\bel_id="([^"]*)"/', $ri_attrs, $_reid ) ) {
-            $ri_el_id = $_reid[1];
-        }
-        $ri_location = [
-            'row'        => $ri_row,
-            'el_id'      => $ri_el_id,
-            'column'     => 0,
-            'position'   => 0,
-            'breadcrumb' => 'Rij ' . $ri_row . ' → Inner rij' . ( $ri_el_id !== '' ? ' (' . $ri_el_id . ')' : '' ),
-        ];
-
-        // Beoordeel de rol van kolom 1 en kolom 2, niet alleen het eerste element van kolom 1.
-        // columns_reverse verwisselt op mobiel de stapelvolgorde van de kolommen. Dat corrigeert
-        // de beeld/tekst-volgorde alleen wanneer de afbeelding in een ándere kolom staat dan de
-        // tekst. Staan beeld en tekst in dezelfde kolom, dan verwisselt het attribuut slechts twee
-        // gelijkwaardige blokken en heeft het geen nut.
-        // De fix-handler doet een str_replace over de volledige post_content. Bied een fix daarom
-        // alleen aan wanneer de openingstag maar één keer voorkomt — anders zouden andere inner
-        // rijen met identieke attributen ongemerkt meeveranderen.
-        $ri_unique = ( substr_count( $content, $ri_open ) === 1 );
-
-        // Fix die het attribuut weghaalt; gedeeld door de twee regels hieronder.
-        $remove_cr_fix = [
-            'fixable'   => true,
-            'action'    => 'remove_attribute',
-            'attribute' => 'columns_reverse',
-            'before'    => $ri_open,
-            'after'     => preg_replace( '/\s*\bcolumns_reverse="1"/', '', $ri_open ),
-        ];
-
-        $ri_cols = preg_split( '/\[vc_column_inner(?:"[^"]*"|\'[^\']*\'|[^\]])*\]/', $ri_body );
-        array_shift( $ri_cols ); // alles vóór de eerste kolom-tag
-
-        // Eén kolom: er valt niets te wisselen, dus het attribuut kan hier nooit werken.
-        if ( count( $ri_cols ) < 2 ) {
-            if ( $cr ) {
-                $viol = [
-                    'tag'      => 'vc_row_inner',
-                    'rule'     => 'columns_reverse_single_column',
-                    'detail'   => 'columns_reverse="1" op een inner rij met ' . ( count( $ri_cols ) === 1 ? 'één kolom' : 'geen kolommen' ) . ' — er is geen tweede kolom om mee te wisselen, het attribuut doet niets',
-                    'snippet'  => $snippet,
-                    'location' => $ri_location,
-                ];
-                if ( $ri_unique ) {
-                    $viol['proposed_fix'] = $remove_cr_fix;
-                }
-                $violations[] = $viol;
-            }
-            continue;
-        }
-
-        $col1_kind = aspera_wpb_column_kind( $ri_cols[0] );
-        $col2_kind = aspera_wpb_column_kind( $ri_cols[1] );
-
-        // Alleen een beeldkolom gevolgd door een tekstkolom vereist columns_reverse.
-        $reverse_needed = ( $col1_kind === 'image' && $col2_kind === 'text' );
-
-        if ( $reverse_needed && ! $cr ) {
-            $viol = [
-                'tag'      => 'vc_row_inner',
-                'rule'     => 'missing_columns_reverse',
-                'detail'   => 'Kolom 1 bevat alleen een afbeelding en kolom 2 de tekst, maar columns_reverse="1" ontbreekt — op mobiel verschijnt de afbeelding boven de tekst',
-                'snippet'  => $snippet,
-                'location' => $ri_location,
-            ];
-            if ( $ri_unique ) {
-                $viol['proposed_fix'] = [
-                    'fixable'   => true,
-                    'action'    => 'add_attribute',
-                    'attribute' => 'columns_reverse',
-                    'value'     => '1',
-                    'before'    => $ri_open,
-                    'after'     => substr( $ri_open, 0, -1 ) . ' columns_reverse="1"]',
-                ];
-            }
-            $violations[] = $viol;
-        } elseif ( ! $reverse_needed && $cr ) {
-            $viol = [
-                'tag'      => 'vc_row_inner',
-                'rule'     => 'unexpected_columns_reverse',
-                'detail'   => 'columns_reverse="1" aanwezig terwijl de kolommen geen gescheiden beeld- en tekstkolom vormen — het attribuut heeft hier geen effect op de beeld/tekst-stapeling',
-                'snippet'  => $snippet,
-                'location' => $ri_location,
-            ];
-            if ( $ri_unique ) {
-                $viol['proposed_fix'] = $remove_cr_fix;
-            }
-            $violations[] = $viol;
-        }
-    }
-
-    // ── Locatie-tracking voor violations ──────────────────────────────────────
-    $loc_row   = 0;
-    $loc_col   = 0;
-    $loc_elem  = 0;
-    $loc_el_id = '';
-    $loc_inner = false;
-    $loc_icol  = 0;
-
-    foreach ( $matches as $m ) {
-        $tag     = $m[1];
-        $attrs   = $m[2];
-        $full_sc = $m[0];
-        $snippet = substr( trim( $attrs ), 0, 80 );
-
-        // ── Locatie bijwerken ─────────────────────────────────────────────
-        if ( $tag === 'vc_row' ) {
-            $loc_row++;
-            $loc_col   = 0;
-            $loc_elem  = 0;
-            $loc_inner = false;
-            $loc_el_id = '';
-            if ( preg_match( '/\bel_id="([^"]*)"/', $attrs, $_eid ) ) {
-                $loc_el_id = $_eid[1];
-            }
-        } elseif ( $tag === 'vc_column' && ! $loc_inner ) {
-            $loc_col++;
-            $loc_elem = 0;
-        } elseif ( $tag === 'vc_row_inner' ) {
-            $loc_inner = true;
-            $loc_icol  = 0;
-        } elseif ( $tag === 'vc_column_inner' ) {
-            $loc_icol++;
-            $loc_elem = 0;
-        } elseif ( ! in_array( $tag, [ 'vc_row', 'vc_column', 'vc_row_inner', 'vc_column_inner' ], true ) ) {
-            $loc_elem++;
-        }
-
-        $_lc = $loc_inner ? $loc_icol : $loc_col;
-        $_cb = [];
-        if ( $loc_row )  $_cb[] = 'Rij ' . $loc_row . ( $loc_el_id !== '' ? ' (' . $loc_el_id . ')' : '' );
-        if ( $_lc )      $_cb[] = ( $loc_inner ? 'Inner kolom ' : 'Kolom ' ) . $_lc;
-        if ( $loc_elem && ! in_array( $tag, [ 'vc_row', 'vc_column', 'vc_row_inner', 'vc_column_inner' ], true ) ) {
-            $_cb[] = '#' . $loc_elem;
-        }
-        $current_location = [
-            'row' => $loc_row, 'el_id' => $loc_el_id,
-            'column' => $_lc, 'position' => $loc_elem,
-            'breadcrumb' => implode( ' → ', $_cb ),
-        ];
-
-        $attr = function ( string $name ) use ( $attrs ): ?string {
-            return preg_match( '/\b' . $name . '="([^"]*)"/', $attrs, $v ) ? $v[1] : null;
-        };
-
-        // ─── Universele css= check (alle shortcodes) ─────────────────
-        // Twee mogelijke vormen:
-        //  - URL-encoded JSON `%7B%22default%22%3A%7B...%7D%7D` (Impreza Design-tab)
-        //  - Legacy WPBakery `.vc_custom_xxx{...}` string
-        $css_raw = $attr( 'css' );
-        if ( $css_raw !== null && $css_raw !== '' ) {
-            $css_decoded = json_decode( urldecode( $css_raw ), true );
-            if ( is_array( $css_decoded ) ) {
-                $design_props = [];
-                $anim_props   = [];
-                foreach ( $css_decoded as $bp => $bp_props ) {
-                    if ( ! is_array( $bp_props ) ) continue;
-                    foreach ( $bp_props as $prop => $val ) {
-                        if ( $prop === 'aspect-ratio' ) continue;
-                        if ( strpos( (string) $prop, 'animation' ) === 0 ) {
-                            $anim_props[] = $bp . '.' . $prop;
-                            continue;
-                        }
-                        $design_props[] = $bp . '.' . $prop;
-                    }
-                }
-                if ( ! empty( $design_props ) ) {
-                    $violations[] = [ 'tag' => $tag, 'rule' => 'design_css_forbidden',
-                        'detail' => 'Design-tab CSS overrides: ' . implode( ', ', $design_props ),
-                        'snippet' => $snippet, 'location' => $current_location ];
-                }
-                if ( ! empty( $anim_props ) ) {
-                    $violations[] = [ 'tag' => $tag, 'rule' => 'animate_detected',
-                        'detail' => 'animation-properties in Design-tab: ' . implode( ', ', $anim_props ),
-                        'snippet' => $snippet, 'location' => $current_location ];
-                }
-            } else {
-                $violations[] = [ 'tag' => $tag, 'rule' => 'css_forbidden',
-                    'detail' => 'css= attribuut aanwezig (legacy WPBakery CSS-string)',
-                    'snippet' => $snippet, 'location' => $current_location ];
-            }
-        }
-
-        // ─── vc_row / vc_column ───────────────────────────────────────
-        if ( in_array( $tag, [ 'vc_row', 'vc_column' ], true ) ) {
-
-            if ( $tag === 'vc_row' ) {
-
-                if ( preg_match( '/\bscroll_effect="1"/', $attrs ) ) {
-                    $violations[] = [ 'tag' => $tag, 'rule' => 'scroll_effect_forbidden',
-                        'detail' => 'scroll_effect="1" aanwezig', 'snippet' => $snippet,
-                        'location' => $current_location ];
-                }
-
-                $bg_image = $attr( 'us_bg_image' );
-                if ( $bg_image !== null && ctype_digit( $bg_image ) ) {
-                    $violations[] = [ 'tag' => $tag, 'rule' => 'hardcoded_bg_image',
-                        'detail' => 'us_bg_image="' . $bg_image . '" — gebruik ACF veldslug in us_bg_image_source',
-                        'snippet' => $snippet,
-                        'location' => $current_location ];
-                }
-
-                $bg_video = $attr( 'us_bg_video' );
-                if ( $bg_video !== null && preg_match( '/^https?:/', $bg_video ) ) {
-                    $violations[] = [ 'tag' => $tag, 'rule' => 'hardcoded_bg_video',
-                        'detail' => 'us_bg_video="' . $bg_video . '" — gebruik {{veldslug}}',
-                        'snippet' => $snippet,
-                        'location' => $current_location ];
-                }
-
-                // Impreza verbergt een achtergrondvideo standaard onder 600px wanneer
-                // us_bg_video_disable_width ontbreekt; het attribuut staat dus alleen in
-                // de shortcode als het van die default afwijkt. Aspera-norm is 1px.
-                $has_bg_video = ( $bg_video !== null && $bg_video !== '' ) || $attr( 'us_bg_show' ) === 'video';
-                if ( $has_bg_video ) {
-                    $disable_width = $attr( 'us_bg_video_disable_width' );
-                    if ( $disable_width === null || trim( $disable_width ) === '' ) {
-                        $violations[] = [ 'tag' => $tag, 'rule' => 'wrong_bg_video_disable_width',
-                            'detail' => 'us_bg_video_disable_width ontbreekt — Impreza-default 600px verbergt de video op mobiel; zet op 1px',
-                            'snippet' => $snippet,
-                            'location' => $current_location ];
-                    } elseif ( strtolower( trim( $disable_width ) ) !== '1px' ) {
-                        $violations[] = [ 'tag' => $tag, 'rule' => 'wrong_bg_video_disable_width',
-                            'detail' => 'us_bg_video_disable_width="' . $disable_width . '" — video verborgen onder ' . $disable_width . '; zet op 1px',
-                            'snippet' => $snippet,
-                            'location' => $current_location ];
-                    }
-                }
-
-                // Vertical Indents (height) op de theme-default vastzetten koppelt de rij
-                // los van Theme Options zonder dat het visueel opvalt: wijzigt de default
-                // later, dan blijft deze rij achter. Impreza schrijft 'default' niet weg,
-                // dus een afwezig attribuut volgt de default en is altijd correct.
-                $row_height = $attr( 'height' );
-                if ( $row_height !== null && $row_height !== '' && $row_height !== 'default' ) {
-                    $height_default = aspera_us_row_height_default();
-                    if ( $row_height === $height_default ) {
-                        $labels = [ 'auto' => 'None', 'small' => 'S', 'medium' => 'M', 'large' => 'L', 'huge' => 'XL' ];
-                        $label  = $labels[ $row_height ] ?? $row_height;
-                        $viol_rh = [ 'tag' => $tag, 'rule' => 'redundant_row_height',
-                            'detail' => 'height="' . $row_height . '" is gelijk aan de theme-default Row Vertical Indents (' . $label . ') — de rij volgt Theme Options niet meer; verwijder het attribuut',
-                            'snippet' => $snippet,
-                            'location' => $current_location ];
-                        // De fix-handler doet een str_replace over de volledige post_content.
-                        // Alleen aanbieden wanneer deze openingstag exact één keer voorkomt,
-                        // anders zouden identieke rijen elders ongemerkt meeveranderen.
-                        if ( substr_count( $content, $full_sc ) === 1 ) {
-                            $viol_rh['proposed_fix'] = [
-                                'fixable'   => true,
-                                'action'    => 'remove_attribute',
-                                'attribute' => 'height',
-                                'before'    => $full_sc,
-                                'after'     => preg_replace( '/\s+height="' . preg_quote( $row_height, '/' ) . '"/', '', $full_sc ),
-                            ];
-                        }
-                        $violations[] = $viol_rh;
-                    }
-                }
-            }
-        }
-
-        // ─── us_post_custom_field ─────────────────────────────────────
-        if ( $tag === 'us_post_custom_field' ) {
-            $key = $attr( 'key' ) ?? '';
-
-            if ( $attr( 'hide_empty' ) !== '1' ) {
-                $violations[] = [ 'tag' => $tag, 'key' => $key, 'rule' => 'missing_hide_empty',
-                    'detail' => 'hide_empty="1" ontbreekt',
-                    'location' => $current_location,
-                    'proposed_fix' => [
-                        'fixable'   => true,
-                        'action'    => 'add_attribute',
-                        'attribute' => 'hide_empty',
-                        'value'     => '1',
-                        'before'    => $full_sc,
-                        'after'     => substr( $full_sc, 0, -1 ) . ' hide_empty="1"]',
-                    ] ];
-            }
-
-            if ( $attr( 'color_link' ) !== '0' && aspera_acf_field_type( $key ) !== 'image' ) {
-                $violations[] = [ 'tag' => $tag, 'key' => $key, 'rule' => 'missing_color_link',
-                    'detail' => 'color_link="0" ontbreekt',
-                    'location' => $current_location,
-                    'proposed_fix' => [
-                        'fixable'   => true,
-                        'action'    => 'add_attribute',
-                        'attribute' => 'color_link',
-                        'value'     => '0',
-                        'before'    => $full_sc,
-                        'after'     => substr( $full_sc, 0, -1 ) . ' color_link="0"]',
-                    ] ];
-            }
-        }
-
-        // ─── Responsive breakpoints op lijst-elementen ────────────────
-        // Aspera-standaard: alle drie de breakpoint-slots zijn in gebruik en hun
-        // breedtes volgen de theme options — slot 1 laptops, slot 2 tablets,
-        // slot 3 mobiles.
-        //
-        // Let op: us-core hanteert zelf ANDERE default-breedtes, namelijk laptops+1
-        // (1201px) voor slot 1, tablets+1 (1101px) voor slot 2 en mobiles+1 (901px)
-        // voor slot 3. Een niet-gezet attribuut valt daarop terug en voldoet dus
-        // nooit aan deze standaard; "niet gezet" is hier een violation, geen
-        // vrijstelling.
-        //
-        // Het kolomaantal per breakpoint blijft buiten beschouwing: dat is een
-        // ontwerpkeuze van de bouwer (zie `aspera_responsive_expected()`). De fix
-        // raakt de kolom-attributen dan ook niet aan.
-        if ( in_array( $tag, ASPERA_RESPONSIVE_LIST_TAGS, true ) && ( $bp_theme = aspera_theme_breakpoints() ) !== null ) {
-            $bp_expected = aspera_responsive_expected( $bp_theme );
-
-            $bp_w_bad = [];
-            $bp_after = $full_sc;
-
-            foreach ( $bp_expected as $bp_slot => $bp_width ) {
-                $bp_w_raw = $attr( 'breakpoint_' . $bp_slot . '_width' );
-                if ( aspera_responsive_px( $bp_w_raw ) !== $bp_width ) {
-                    $bp_trim = $bp_w_raw === null ? '' : trim( (string) $bp_w_raw );
-                    if ( $bp_trim === '' ) {
-                        $bp_found = 'niet gezet (us-core valt terug op een eigen default)';
-                    } elseif ( $bp_trim === '0px' ) {
-                        $bp_found = 'uitgeschakeld (0px)';
-                    } else {
-                        $bp_found = '"' . $bp_trim . '"';
-                    }
-                    $bp_w_bad[] = 'slot ' . $bp_slot . ' is ' . $bp_found . ' — verwacht "'
-                                  . $bp_width . 'px" (' . ASPERA_RESPONSIVE_SLOT_LABELS[ $bp_slot ] . ')';
-                }
-
-                $bp_after = aspera_sc_set_attr( $bp_after, 'breakpoint_' . $bp_slot . '_width', $bp_width . 'px' );
-            }
-
-            if ( $bp_w_bad ) {
-                $violations[] = [ 'tag' => $tag, 'rule' => 'responsive_breakpoint_width_mismatch',
-                    'detail' => implode( '; ', $bp_w_bad ),
-                    'location' => $current_location,
-                    'proposed_fix' => [
-                        'fixable'     => true,
-                        'action'      => 'set_responsive_breakpoints',
-                        'description' => 'De drie breakpoint-breedtes worden gezet op '
-                                         . $bp_expected[1] . 'px, ' . $bp_expected[2] . 'px en '
-                                         . $bp_expected[3] . 'px; het kolomaantal blijft ongewijzigd.',
-                        'before'      => $full_sc,
-                        'after'       => $bp_after,
-                    ] ];
-            }
-        }
-
-        // ─── us_btn ───────────────────────────────────────────────────
-        if ( $tag === 'us_btn' ) {
-            $label     = $attr( 'label' ) ?? '';
-            $link_raw  = $attr( 'link' );
-            $link_data = $link_raw !== null ? json_decode( urldecode( $link_raw ), true ) : null;
-
-            if ( $attr( 'hide_with_empty_link' ) !== '1' ) {
-                $violations[] = [ 'tag' => $tag, 'label' => $label,
-                    'rule' => 'missing_hide_with_empty_link',
-                    'detail' => 'hide_with_empty_link="1" ontbreekt',
-                    'location' => $current_location,
-                    'proposed_fix' => [
-                        'fixable'   => true,
-                        'action'    => 'add_attribute',
-                        'attribute' => 'hide_with_empty_link',
-                        'value'     => '1',
-                        'before'    => $full_sc,
-                        'after'     => substr( $full_sc, 0, -1 ) . ' hide_with_empty_link="1"]',
-                    ] ];
-            }
-
-            $el_class = $attr( 'el_class' );
-            if ( $el_class === null || $el_class === '' ) {
-                $violations[] = [ 'tag' => $tag, 'label' => $label,
-                    'rule' => 'missing_el_class',
-                    'detail' => 'el_class ontbreekt op us_btn',
-                    'location' => $current_location ];
-            }
-
-            // ─── empty_btn_style: style="" aanwezig ────────────────────────
-            $style = $attr( 'style' );
-            if ( $style !== null && $style === '' ) {
-                $violations[] = [ 'tag' => $tag, 'label' => $label,
-                    'rule'   => 'empty_btn_style',
-                    'detail' => 'style="" — stijl was ingesteld maar het button-stijlobject bestaat niet meer in het framework',
-                    'location' => $current_location ];
-            }
-
-            if ( preg_match( '/\{\{bl_[\w_]+\}\}/', $label ) ) {
-                if ( ! isset( $link_data['type'] ) || $link_data['type'] !== 'custom_field' || empty( $link_data['custom_field'] ) ) {
-                    $violations[] = [ 'tag' => $tag, 'label' => $label,
-                        'rule'   => 'missing_acf_link',
-                        'detail' => 'label verwijst naar ACF bl_-veld maar link= heeft geen custom_field verwijzing',
-                        'location' => $current_location ];
-                }
-            }
-
-            // ─── hardcoded_link: hardcoded URL in link= ───────────────
-            if ( is_array( $link_data )
-                 && ( ! isset( $link_data['type'] ) || $link_data['type'] !== 'custom_field' )
-                 && ! empty( $link_data['url'] ) ) {
-                $violations[] = [ 'tag' => $tag, 'label' => $label,
-                    'rule'   => 'hardcoded_link',
-                    'detail' => 'link= bevat hardcoded URL "' . $link_data['url'] . '" — gebruik een ACF custom_field verwijzing',
-                    'location' => $current_location ];
-            }
-
-            // ─── wrong_link_field_prefix: opt_ veld zonder option/ ────
-            if ( isset( $link_data['type'] ) && $link_data['type'] === 'custom_field'
-                 && ! empty( $link_data['custom_field'] )
-                 && preg_match( '/^opt_/', $link_data['custom_field'] ) ) {
-                $violations[] = [ 'tag' => $tag, 'label' => $label,
-                    'rule'   => 'wrong_link_field_prefix',
-                    'detail' => 'link= verwijst naar option page veld "' . $link_data['custom_field'] . '" zonder option/ prefix — gebruik "option/' . $link_data['custom_field'] . '"',
-                    'location' => $current_location ];
-            }
-        }
-
-        // ─── us_page_block ────────────────────────────────────────────
-        if ( $tag === 'us_page_block' ) {
-            $remove_rows = $attr( 'remove_rows' );
-            $pb_id       = $attr( 'id' ) ?? '';
-            $pb_title    = $pb_id ? get_the_title( (int) $pb_id ) : '';
-            $pb_ref      = $pb_id ? 'page block #' . $pb_id . ( $pb_title ? ' (' . $pb_title . ')' : '' ) : '';
-
-            if ( $remove_rows === null || $remove_rows === '' ) {
-                $violations[] = [
-                    'tag'    => $tag, 'id' => $pb_id,
-                    'rule'   => 'missing_remove_rows',
-                    'detail' => $pb_ref . ' — remove_rows ontbreekt — voeg remove_rows="1" toe',
-                    'location' => $current_location,
-                ];
-            } elseif ( $remove_rows === 'parent_row' ) {
-                $sibling_count = $pb_sibling[ trim( $attrs ) ] ?? 0;
-                if ( $sibling_count > 1 ) {
-                    $violations[] = [
-                        'tag'    => $tag, 'id' => $pb_id,
-                        'rule'   => 'parent_row_with_siblings',
-                        'detail' => $pb_ref . ' — remove_rows="parent_row" maar de parent container bevat ' . $sibling_count . ' elementen — gebruik remove_rows="1"',
-                        'location' => $current_location,
-                    ];
-                }
-            }
-        }
-
-        // ─── us_image ─────────────────────────────────────────────────
-        if ( $tag === 'us_image' ) {
-            $image = $attr( 'image' );
-            if ( $image !== null && ctype_digit( $image ) ) {
-                $violations[] = [ 'tag' => $tag, 'rule' => 'hardcoded_image',
-                    'detail' => 'image="' . $image . '" — hardcoded media-ID; gebruik {{veldslug}} of een ACF-veldverwijzing',
-                    'location' => $current_location ];
-            }
-
-            // ─── us_image_wrong_size ──────────────────────────────────
-            // "full" is de enige toegestane waarde. Afgeleide us_*-formaten
-            // verwijzen naar theme-registraties die niet meer bestaan zodra de
-            // Additional Image Sizes zijn opgeschoond (zie image_sizes_registered);
-            // de verwijzing is dan dood en het element toont afwijkend.
-            $img_size = $attr( 'size' );
-            if ( $img_size === null ) {
-                $violations[] = [ 'tag' => $tag, 'rule' => 'us_image_wrong_size',
-                    'detail' => 'size-attribuut ontbreekt — enige toegestane waarde is "full"',
-                    'location' => $current_location,
-                    'proposed_fix' => [
-                        'fixable'   => true,
-                        'action'    => 'add_attribute',
-                        'attribute' => 'size',
-                        'value'     => 'full',
-                        'before'    => $full_sc,
-                        'after'     => substr( $full_sc, 0, -1 ) . ' size="full"]',
-                    ] ];
-            } elseif ( $img_size !== 'full' ) {
-                $violations[] = [ 'tag' => $tag, 'rule' => 'us_image_wrong_size',
-                    'detail' => 'size="' . $img_size . '" — enige toegestane waarde is "full"'
-                                . ( strpos( $img_size, 'us_' ) === 0
-                                    ? '; verwijst naar een theme-registratie die na het opschonen van Additional Image Sizes niet meer bestaat'
-                                    : '' ),
-                    'location' => $current_location,
-                    'proposed_fix' => [
-                        'fixable'   => true,
-                        'action'    => 'replace_value',
-                        'attribute' => 'size',
-                        'value'     => 'full',
-                        'before'    => $full_sc,
-                        'after'     => str_replace( 'size="' . $img_size . '"', 'size="full"', $full_sc ),
-                    ] ];
-            }
-        }
-
-        // ─── vc_video ─────────────────────────────────────────────────
-        if ( $tag === 'vc_video' ) {
-            if ( preg_match( '/\bkey="/', $attrs ) && $attr( 'source' ) === null ) {
-                $violations[] = [ 'tag' => $tag, 'rule' => 'vc_video_wrong_attribute',
-                    'detail' => 'key= aanwezig — gebruik source= voor de oEmbed veldslug',
-                    'snippet' => $snippet,
-                    'location' => $current_location ];
-            }
-        }
-
-        // ─── empty_style_attr: lege *_style attribuut op us_* elementen ─
-        if ( strpos( $tag, 'us_' ) === 0 ) {
-            if ( preg_match_all( '/\b((?:\w+_)?style)="\s*"/', $attrs, $style_m ) ) {
-                foreach ( $style_m[1] as $style_attr ) {
-                    if ( $tag === 'us_btn' && $style_attr === 'style' ) continue;
-                    // Legacy typografie-attributen zijn geen stijlobject-referentie.
-                    if ( in_array( $style_attr, ASPERA_EMPTY_STYLE_ATTR_EXCEPTIONS['attributes'], true ) ) continue;
-                    $violations[] = [ 'tag' => $tag, 'rule' => 'empty_style_attr',
-                        'detail' => $style_attr . '="" — stijl was ingesteld maar het stijlobject bestaat niet meer in het framework',
-                        'location' => $current_location,
-                        'proposed_fix' => [
-                            'fixable'   => true,
-                            'action'    => 'remove_attribute',
-                            'attribute' => $style_attr,
-                            'before'    => $full_sc,
-                            'after'     => preg_replace( '/\s+' . preg_quote( $style_attr, '/' ) . '="\s*"/', '', $full_sc ),
-                        ] ];
-                }
-            }
-        }
-
-        // ─── Wrong option syntax: {{option: in plaats van {{option/ ──
-        if ( strpos( $attrs, '{{option:' ) !== false ) {
-            if ( preg_match_all( '/\b([\w_]+)="([^"]*\{\{option:[^}]*\}\}[^"]*)"/', $attrs, $opt_m, PREG_SET_ORDER ) ) {
-                foreach ( $opt_m as $om ) {
-                    $corrected_val = str_replace( '{{option:', '{{option/', $om[2] );
-                    $violations[] = [ 'tag' => $tag, 'rule' => 'wrong_option_syntax',
-                        'detail' => $om[1] . '="' . $om[2] . '" — gebruik {{option/veldslug}} in plaats van {{option:veldslug}}',
-                        'location' => $current_location,
-                        'proposed_fix' => [
-                            'fixable'   => true,
-                            'action'    => 'replace_value',
-                            'attribute' => $om[1],
-                            'value'     => $corrected_val,
-                            'before'    => $om[1] . '="' . $om[2] . '"',
-                            'after'     => $om[1] . '="' . $corrected_val . '"',
-                        ] ];
-                }
-            }
-        }
-
-        // ─── Hardcoded tekst (alleen templates en page blocks) ────────
-        if ( $check_text ) {
-            foreach ( [ 'label', 'text' ] as $attr_name ) {
-                $val = $attr( $attr_name );
-                if ( $val === null || $val === '' ) continue;
-                if ( preg_match( '/^\{\{[\w_\/]+\}\}$/', $val ) ) continue;
-                if ( strpos( $val, '%7B' ) === 0 || strpos( $val, '%7b' ) === 0 ) continue;
-                if ( preg_match( '/[a-zA-Z]/', $val ) && ! preg_match( '/^[\w_]+$/', $val ) ) {
-                    // Kent het element deze parameter niet als dynamic value, dan is
-                    // hardcoderen de enige mogelijkheid en is het geen fout maar een
-                    // vastlegging (zie ASPERA_NO_DYNAMIC_TEXT_PARAMS).
-                    $no_dynamic = in_array(
-                        $attr_name,
-                        ASPERA_NO_DYNAMIC_TEXT_PARAMS['params'][ $tag ] ?? [],
-                        true
-                    );
-                    $violations[] = [ 'tag' => $tag,
-                        'rule'   => $no_dynamic ? 'hardcoded_text_no_dynamic_support' : 'hardcoded_' . $attr_name,
-                        'detail' => $no_dynamic
-                            ? $attr_name . '="' . $val . '" — ' . $tag . ' biedt geen dynamic value voor deze parameter (us-core '
-                              . ASPERA_NO_DYNAMIC_TEXT_PARAMS['verified_against'] . '), dus een ACF-koppeling is hier niet te leggen'
-                            : $attr_name . '="' . $val . '" — hardcoded tekst in template/page block',
-                        'location' => $current_location ];
-                }
-            }
-        }
-
-        // ─── animate_detected: appear animatie aanwezig (universeel) ──
-        $animate = $attr( 'animate' );
-        if ( $animate !== null && $animate !== '' ) {
-            $violations[] = [ 'tag' => $tag, 'rule' => 'animate_detected',
-                'detail' => 'animate="' . $animate . '" — appear animatie aanwezig', 'snippet' => $snippet,
-                'location' => $current_location ];
-        }
-
-        // ─── responsive_hide_detected: verborgen op breakpoint (universeel) ──
-        $hide_bps = [];
-        foreach ( [ 'default', 'laptops', 'tablets', 'mobiles' ] as $bp ) {
-            if ( $attr( 'hide_on_' . $bp ) === '1' ) {
-                $hide_bps[] = $bp;
-            }
-        }
-        if ( ! empty( $hide_bps ) ) {
-            $violations[] = [ 'tag' => $tag, 'rule' => 'responsive_hide_detected',
-                'detail' => 'verborgen op: ' . implode( ', ', $hide_bps ), 'snippet' => $snippet,
-                'location' => $current_location ];
-        }
-    }
-
-    // ── Post-niveau: dezelfde ACF-veldnaam meerdere keren opgeroepen ──────────
-    // Bij het dupliceren van elementen worden veldverwijzingen makkelijk meegekopieerd.
-    // Eén melding per post, niet per veld: de post is het aanknopingspunt voor controle.
-    // ── Post-niveau: verwijzing naar een ACF-veld dat niet meer bestaat ───────
-    // Een verwijderd of hernoemd veld levert geen foutmelding op: het element rendert
-    // leeg, en een conditie op zo'n veld vuurt nooit meer. Eén melding per veldnaam.
-    if ( in_array( $post_type, [ 'page', 'us_content_template', 'us_page_block' ], true ) ) {
-        foreach ( aspera_wpb_unknown_field_refs( $content ) as $field_name => $ref ) {
-            // Per soort verwijzing en element benoemen waar het veld wordt ingezet,
-            // zodat de melding zonder handmatig zoeken naar de plek in het template leidt.
-            $parts = [];
-            foreach ( $ref['contexts'] as $context => $context_count ) {
-                list( $kind, $tag ) = explode( '|', $context, 2 );
-                $parts[] = $context_count . 'x ' . aspera_wpb_ref_kind_label( $kind ) . ' op ' . $tag;
-            }
-
-            $violations[] = [
-                'tag'    => 'post',
-                'rule'   => 'unknown_acf_field',
-                'detail' => 'Veld "' . $field_name . '" bestaat niet (meer) als ACF-veld. '
-                            . $ref['count'] . ' ' . ( $ref['count'] === 1 ? 'verwijzing' : 'verwijzingen' )
-                            . ': ' . implode( ', ', $parts ),
-            ];
-        }
-    }
-
-    if ( in_array( $post_type, [ 'page', 'us_content_template', 'us_page_block' ], true )
-         && ! aspera_wpb_duplicate_fields_exempt( $post ) ) {
-        $dupes = aspera_wpb_duplicate_field_refs( $content );
-        if ( ! empty( $dupes ) ) {
-            $violations[] = [
-                'tag'    => 'post',
-                'rule'   => 'duplicate_acf_fields',
-                'detail' => 'Duplicate ACF-veldwaarden gedetecteerd in "' . get_the_title( $post->ID ) . '" ('
-                    . count( $dupes ) . ' ' . ( count( $dupes ) === 1 ? 'veld komt' : 'velden komen' )
-                    . ' meerdere keren voor)',
-            ];
-        }
-    }
-
-    return [
-        'violations'      => $violations,
-        'shortcode_count' => count( $matches ),
-        'post_type'       => $post_type,
-    ];
-}
-
-/**
- * Bepaalt of een post is uitgezonderd van duplicate_acf_fields.
- *
- * Paginatemplates volgens de Aspera-conventie "Page - Template {nummer}" zijn juist
- * gebouwd op herhaling: elke layout-variant roept dezelfde velden opnieuw op vanuit een
- * eigen conditie. Een melding daarop is per definitie ruis.
- *
- * Uit te breiden per site via de filter 'aspera_duplicate_fields_exempt': een map
- * post_type => regex op de posttitel.
- */
-function aspera_wpb_duplicate_fields_exempt( WP_Post $post ): bool {
-    $exempt = apply_filters( 'aspera_duplicate_fields_exempt', [
-        // "Page - Template 1", ook met en-dash of afwijkende spatiëring
-        // De u-modifier is nodig om en-dash en em-dash als één teken te matchen.
-        'us_content_template' => '/^\s*page\s*[-–—]\s*template\s*\d+/iu',
-    ] );
-
-    $pattern = $exempt[ $post->post_type ] ?? null;
-
-    return $pattern !== null && (bool) preg_match( $pattern, $post->post_title );
-}
-
-/**
- * Geeft de ACF-veldnamen terug die binnen één post meer dan één keer worden opgeroepen.
- *
- * Meegeteld worden key="veldnaam" (us_post_custom_field), {{veldnaam}} in elk attribuut
- * (us_image, achtergrondafbeelding, button-label) en de custom_field-verwijzing in
- * us_btn link=. Per shortcode-element telt een veldnaam maar één keer, zodat één element
- * dat hetzelfde veld in twee attributen gebruikt geen duplicaat oplevert.
- *
- * Option page-velden blijven buiten beschouwing: die zijn globaal en worden bewust
- * hergebruikt. Herkenbaar aan {{option/...}}, key="option|..." en de opt_-prefix.
- *
- * Retourneert een map veldnaam => aantal, alleen voor namen met een telling van 2 of hoger.
- */
-function aspera_wpb_duplicate_field_refs( string $content ): array {
-    $field_patterns = apply_filters( 'aspera_field_patterns', [
-        '/\{\{([\w_]+)\}\}/',   // {{veldnaam}} — UpSolution/US
-        '/\bkey="([\w_]+)"/',   // key="veldnaam" — us_post_custom_field
-    ] );
-
-    preg_match_all( '/\[(\w+)((?:"[^"]*"|\'[^\']*\'|[^\]])*)\]/', $content, $els, PREG_SET_ORDER );
-
-    $all_refs = [];
-
-    foreach ( $els as $el ) {
-        $tag   = $el[1];
-        $attrs = $el[2];
-
-        $refs = [];
-        foreach ( $field_patterns as $pattern ) {
-            if ( preg_match_all( $pattern, $attrs, $f ) ) {
-                $refs = array_merge( $refs, array_filter( $f[1] ) );
-            }
-        }
-
-        if ( $tag === 'us_btn' && preg_match( '/\blink="([^"]+)"/', $attrs, $link_match ) ) {
-            $link_data = json_decode( urldecode( $link_match[1] ), true );
-            if ( isset( $link_data['type'], $link_data['custom_field'] )
-                 && $link_data['type'] === 'custom_field'
-                 && ! empty( $link_data['custom_field'] ) ) {
-                $refs[] = $link_data['custom_field'];
-            }
-        }
-
-        // Option page-velden overslaan; per element blijft elke veldnaam uniek.
-        $refs = array_filter( array_unique( $refs ), function ( $ref ) {
-            return strpos( $ref, 'option/' ) !== 0
-                && strpos( $ref, 'option|' ) !== 0
-                && strpos( $ref, 'opt_' ) !== 0;
-        } );
-
-        $all_refs = array_merge( $all_refs, $refs );
-    }
-
-    return array_filter( array_count_values( $all_refs ), function ( $count ) {
-        return $count > 1;
-    } );
-}
-
-/**
- * Ingebouwde UpSolution dynamic tags — géén ACF-velden.
- *
- * Deze namen komen in dezelfde {{...}}-notatie voor als ACF-veldverwijzingen, maar
- * worden door het thema zelf ingevuld. Ze mogen nooit als onbekend veld gelden.
- * Bron: us-core config/dynamic-values.php en de elementenconfiguratie.
- */
-function aspera_us_dynamic_tags(): array {
-    return apply_filters( 'aspera_us_dynamic_tags', [
-        'site_title', 'site_icon', 'the_title', 'the_thumbnail', 'post_type_singular',
-        'post_type_plural', 'comment_count', 'post_count', 'user_count', 'favs_count',
-        'taxonomy_label_singular', 'taxonomy_label_plural', 'current_id', 'now',
-        'today', 'today_now', 'address', 'image', 'url', 'text', 'custom_field',
-        'dynamic_variable', 'us_tile_additional_image',
-    ] );
-}
-
-/**
- * Geeft de ACF-veldverwijzingen in een post terug die naar een niet-bestaand veld wijzen.
- *
- * Verzamelt alle vier de verwijzingsvormen die in een template voorkomen:
- *   1. key="veldnaam"                     — us_post_custom_field
- *   2. {{veldnaam}}                       — dynamic tag in elk attribuut
- *   3. link="..." (URL-encoded JSON)      — us_btn met type custom_field
- *   4. conditions="..." (URL-encoded JSON) — WPBakery Custom Field Conditions
- *
- * Vorm 4 is het belangrijkst: een conditie op een verwijderd veld vuurt nooit meer,
- * waardoor het omsloten element stil onzichtbaar blijft zonder foutmelding.
- *
- * Buiten beschouwing blijven option page-velden (globaal, eigen opslag), ingebouwde
- * UpSolution dynamic tags en namen die met een underscore beginnen (WP-interne meta).
- *
- * Retourneert een map veldnaam => [ 'count' => aantal, 'contexts' => [ 'soort|tag' => aantal ] ],
- * zodat de melding kan benoemen waar de verwijzing staat en in welke vorm.
- */
-function aspera_wpb_unknown_field_refs( string $content ): array {
-    $known = aspera_acf_field_map();
-    if ( empty( $known ) ) return [];   // geen ACF-velden bekend: niets te vergelijken
-
-    $field_patterns = apply_filters( 'aspera_field_patterns', [
-        '/\{\{([\w_]+)\}\}/',   // {{veldnaam}} — UpSolution/US
-        '/\bkey="([\w_]+)"/',   // key="veldnaam" — us_post_custom_field
-    ] );
-
-    // Soort verwijzing per patroon. Patronen die via het filter zijn toegevoegd
-    // hebben geen bekend soort en vallen terug op 'element'.
-    $pattern_kinds = [
-        '/\{\{([\w_]+)\}\}/' => 'dynamic_tag',
-        '/\bkey="([\w_]+)"/' => 'field_element',
-    ];
-
-    preg_match_all( '/\[(\w+)((?:"[^"]*"|\'[^\']*\'|[^\]])*)\]/', $content, $els, PREG_SET_ORDER );
-
-    $dynamic_tags = aspera_us_dynamic_tags();
-    $all_refs     = [];   // losse verwijzingen: [ 'name' => …, 'kind' => …, 'tag' => … ]
-
-    foreach ( $els as $el ) {
-        $tag   = $el[1];
-        $attrs = $el[2];
-
-        foreach ( $field_patterns as $pattern ) {
-            if ( preg_match_all( $pattern, $attrs, $f ) ) {
-                $kind = $pattern_kinds[ $pattern ] ?? 'element';
-                foreach ( array_filter( $f[1] ) as $name ) {
-                    $all_refs[] = [ 'name' => $name, 'kind' => $kind, 'tag' => $tag ];
-                }
-            }
-        }
-
-        if ( $tag === 'us_btn' && preg_match( '/\blink="([^"]+)"/', $attrs, $link_match ) ) {
-            $link_data = json_decode( urldecode( $link_match[1] ), true );
-            if ( isset( $link_data['type'], $link_data['custom_field'] )
-                 && $link_data['type'] === 'custom_field'
-                 && ! empty( $link_data['custom_field'] ) ) {
-                $all_refs[] = [ 'name' => $link_data['custom_field'], 'kind' => 'btn_link', 'tag' => $tag ];
-            }
-        }
-
-        // Custom Field Conditions: cf_name_predefined (dropdown) of cf_name (handmatig)
-        if ( preg_match( '/\bconditions="([^"]+)"/', $attrs, $cond_match ) ) {
-            $decoded = json_decode( urldecode( $cond_match[1] ), true );
-            if ( is_array( $decoded ) ) {
-                foreach ( $decoded as $c ) {
-                    if ( ! is_array( $c ) ) continue;
-                    // Een conditie op iets anders dan een custom field (taxonomie, rol)
-                    // kan een stale cf_name uit de editor bevatten; die telt niet mee.
-                    if ( isset( $c['param'] ) && $c['param'] !== 'custom_field' ) continue;
-                    $name = aspera_wpb_condition_field_name( $c );
-                    if ( $name !== '' ) {
-                        $all_refs[] = [ 'name' => $name, 'kind' => 'condition', 'tag' => $tag ];
-                    }
-                }
-            }
-        }
-    }
-
-    $unknown = [];
-    foreach ( $all_refs as $ref ) {
-        $name = (string) $ref['name'];
-        if ( $name === '' || $name[0] === '_' ) continue;
-        if ( strpos( $name, 'option/' ) === 0 || strpos( $name, 'option|' ) === 0
-             || strpos( $name, 'opt_' ) === 0 ) continue;
-        if ( in_array( $name, $dynamic_tags, true ) ) continue;
-        if ( isset( $known[ $name ] ) ) continue;
-
-        if ( ! isset( $unknown[ $name ] ) ) {
-            $unknown[ $name ] = [ 'count' => 0, 'contexts' => [] ];
-        }
-        $context = $ref['kind'] . '|' . $ref['tag'];
-        $unknown[ $name ]['count']++;
-        $unknown[ $name ]['contexts'][ $context ] = ( $unknown[ $name ]['contexts'][ $context ] ?? 0 ) + 1;
-    }
-
-    return $unknown;
-}
-
-/**
- * Bepaalt de veldnaam uit één WPBakery Custom Field Condition.
- *
- * De select `cf_name_predefined` (us-core `config/elements_conditional_options.php`)
- * kent twee waarden die géén veldnaam zijn:
- *   'custom' — de gebruiker typt de naam zelf, die staat dan in `cf_name`
- *   '-'      — nog niets gekozen, dus geen veldverwijzing
- * Spiegelt de themalogica in us-core `functions/helpers.php`.
- *
- * Retourneert een lege string wanneer de conditie naar geen enkel veld verwijst.
- */
-function aspera_wpb_condition_field_name( array $c ): string {
-    $name = isset( $c['cf_name_predefined'] ) && is_string( $c['cf_name_predefined'] )
-        ? $c['cf_name_predefined'] : '';
-
-    if ( $name === 'custom' || $name === '' ) {
-        $name = isset( $c['cf_name'] ) && is_string( $c['cf_name'] ) ? $c['cf_name'] : '';
-    }
-
-    return $name === '-' ? '' : $name;
-}
-
-/**
- * Nederlandse omschrijving van een verwijzingssoort, voor gebruik in violation-details.
- */
-function aspera_wpb_ref_kind_label( string $kind ): string {
-    $labels = [
-        'dynamic_tag'   => 'dynamic tag',
-        'field_element' => 'key-attribuut',
-        'btn_link'      => 'knoplink',
-        'condition'     => 'conditionele weergaveregel',
-        'element'       => 'verwijzing',
-    ];
-
-    return $labels[ $kind ] ?? 'verwijzing';
-}
-
-/**
- * Extraheert een genormaliseerde tag-reeks uit WPBakery post_content.
- * Attributen worden genegeerd — alleen de volgorde van shortcode-tags telt.
- * Sluitende tags worden uitgefilterd zodat alleen opening tags overblijven.
- */
-function aspera_tag_sequence( string $content ): array {
-    preg_match_all( '/\[(\w+)(?:"[^"]*"|\'[^\']*\'|[^\]])*\]/', $content, $m );
-    return $m[1];
-}
-
-/**
- * Berekent de structurele gelijkenis tussen twee tag-reeksen via LCS.
- * Geeft een waarde tussen 0.0 (volledig anders) en 1.0 (identiek).
- * Formule: 2 * LCS_lengte / (lengte_a + lengte_b)
- */
-function aspera_sequence_similarity( array $a, array $b ): float {
-    $la = count( $a );
-    $lb = count( $b );
-    if ( $la === 0 && $lb === 0 ) return 1.0;
-    if ( $la === 0 || $lb === 0 ) return 0.0;
-
-    // Longest Common Subsequence via dynamisch programmeren
-    $dp = array_fill( 0, $la + 1, array_fill( 0, $lb + 1, 0 ) );
-    for ( $i = 1; $i <= $la; $i++ ) {
-        for ( $j = 1; $j <= $lb; $j++ ) {
-            $dp[$i][$j] = ( $a[ $i - 1 ] === $b[ $j - 1 ] )
-                ? $dp[$i-1][$j-1] + 1
-                : max( $dp[$i-1][$j], $dp[$i][$j-1] );
-        }
-    }
-
-    return ( 2 * $dp[$la][$lb] ) / ( $la + $lb );
-}
-
-/**
- * Whitelist van geldige framework CSS var-namen.
- * Formaat: naam zonder --color- prefix, hyphens vervangen door underscores.
- * In shortcodes/JSON opgeslagen als _varnaam; in CSS als var(--color-varnaam).
- * Leest dynamisch de actieve Impreza kleurenschema-waarden uit de database.
- * Geeft een array terug met twee keys:
- * - 'whitelist' : array van var-namen (zonder _-prefix) die geldig zijn
- * - 'hex_map'   : array van strtolower(#hex) => [var_naam, ...] voor auto-suggesties
- */
-function aspera_get_color_scheme(): array {
-    static $cache = null;
-    if ( $cache !== null ) return $cache;
-
-    // usof_options_Impreza bevat de live kleurwaarden na aanpassing via de Theme Options UI.
-    // usof_style_schemes_Impreza bevat alleen de presets — niet de actuele staat.
-    $options = get_option( 'usof_options_Impreza', [] );
-    if ( empty( $options ) || ! is_array( $options ) ) {
-        return [ 'whitelist' => [], 'hex_map' => [] ];
-    }
-
-    $whitelist = [];
-    $hex_map   = [];
-
-    foreach ( $options as $key => $value ) {
-        if ( strpos( $key, 'color_' ) !== 0 ) continue;
-        if ( ! is_string( $value ) ) continue;
-
-        $var_name    = substr( $key, 6 );
-        $whitelist[] = $var_name;
-
-        // Alleen simpele hex-waarden opnemen in hex_map
-        if ( preg_match( '/^#[0-9a-fA-F]{3,8}$/', $value ) ) {
-            $hex_lower = strtolower( $value );
-            $hex_map[ $hex_lower ][] = $var_name;
-        }
-    }
-
-    $cache = [ 'whitelist' => array_unique( $whitelist ), 'hex_map' => $hex_map ];
-    return $cache;
-}
-
-/**
- * Bekende Impreza vars die buiten het kleurenschema (usof_style_schemes_Impreza) vallen.
- * Herkomst onbekend — mogelijk interne Impreza vars voor transparante header-modus.
- * Worden als geldig behandeld totdat Impreza uitsluitsel geeft.
- *
- * @return string[]
- */
-function aspera_impreza_extra_vars(): array {
-    static $vars = [
-        'header_top_transparent_bg',
-        'header_top_transparent_text',
-        'header_top_transparent_text_hover',
-        'header_transparent_bg',
-        'alt_content_overlay_grad',
-        'content_overlay_grad',
-        'content_primary_grad',
-        'alt_content_primary_grad',
-        'content_secondary_grad',
-        'alt_content_secondary_grad',
-        'content_faded_grad',
-        'alt_content_faded_grad',
-        'footer_bg_grad',
-        'content_bg_grad',
-    ];
-    return $vars;
-}
-
-/**
  * Retourneert arrays met geïnstalleerde en actieve plugin slugs.
  * Gecached per request via static variabele.
  *
@@ -1673,10 +292,9 @@ function aspera_get_plugin_slugs(): array {
 }
 
 /**
- * Is het Impreza-framework op deze site geïnstalleerd?
- * True zodra een geïnstalleerd thema Impreza is of Impreza als parent heeft
- * (Impreza, Impreza Child, Aspera Child). Sites met een eigen standalone
- * thema geven false; Impreza-regels zijn daar niet van toepassing.
+ * Is Impreza (thema, child theme of UpSolution Core) op deze site geïnstalleerd?
+ * Zolang dat zo is, is de data in de database in gebruik en dus geen restant; de
+ * plugin meldt dan het thema en de plugin zelf.
  */
 function aspera_impreza_installed(): bool {
     static $cache = null;
@@ -1688,6 +306,7 @@ function aspera_impreza_installed(): bool {
             break;
         }
     }
+    if ( in_array( 'us-core', aspera_get_plugin_slugs()['installed'], true ) ) $cache = true;
     return $cache;
 }
 
@@ -1699,23 +318,27 @@ function aspera_wpbakery_installed(): bool {
 }
 
 /**
- * Option-groepen die achterblijven nadat Impreza (en het meegeleverde WPBakery)
- * van een site is verwijderd. Een groep geldt alleen als restant wanneer de
- * bijbehorende installatiecheck false geeft. De patronen staan alleen hier:
- * detectie en fix-hercontrole lezen beide deze functie, de fix neemt nooit
- * patronen uit de POST-body aan.
+ * Wat er achterblijft nadat Impreza, UpSolution Core of WPBakery van een site is
+ * verwijderd: options (`patterns`), posts (`post_types`) en postmeta (`meta`). Een
+ * groep geldt alleen als restant wanneer de installatiecheck false geeft. De
+ * patronen staan alleen hier: detectie en fix-hercontrole lezen beide deze functie,
+ * de fix neemt nooit patronen uit de POST-body aan.
  */
 function aspera_impreza_leftover_option_groups(): array {
     return [
         'impreza'  => [
             'label'     => 'Impreza / UpSolution Core',
             'installed' => 'aspera_impreza_installed',
-            'patterns'  => [ 'us\\_%', 'usof\\_%', '\\_us\\_%', '\\_transient\\_us\\_%', '\\_transient\\_timeout\\_us\\_%', '\\_site\\_transient\\_us\\_%', 'Impreza\\_%', 'theme\\_mods\\_Impreza', 'theme\\_mods\\_Impreza-child' ],
+            'patterns'  => [ 'us\\_%', 'usof\\_%', '\\_us\\_%', '\\_transient\\_us\\_%', '\\_transient\\_timeout\\_us\\_%', '\\_site\\_transient\\_us\\_%', 'Impreza\\_%', 'theme\\_mods\\_Impreza', 'theme\\_mods\\_Impreza-child', 'widget\\_us\\_%' ],
+            'post_types' => [ 'us\\_%' ],
+            'meta'       => [ 'us\\_%', '\\_us\\_%', 'usof\\_%', 'usb\\_%', '\\_usb\\_%' ],
         ],
         'wpbakery' => [
             'label'     => 'WPBakery',
             'installed' => 'aspera_wpbakery_installed',
             'patterns'  => [ 'wpb\\_%', 'vc\\_%' ],
+            'post_types' => [ 'vc\\_%', 'vc4\\_%' ],
+            'meta'       => [ 'wpb\\_%', '\\_wpb\\_%', 'vc\\_%', '\\_vc\\_%' ],
         ],
     ];
 }
@@ -1733,6 +356,91 @@ function aspera_impreza_leftover_options( string $group ): array {
         "SELECT option_name FROM {$wpdb->options} WHERE {$where} ORDER BY option_name",
         $groups[ $group ]['patterns']
     ) );
+}
+
+/**
+ * Post types van Impreza/WPBakery waarvan nog posts in de database staan.
+ * Een geregistreerd post type is in gebruik (bv. door het maatwerkthema) en telt
+ * niet als restant.
+ *
+ * @return array<string,array{group:string,label:string,count:int,has_content:bool}>
+ */
+function aspera_impreza_leftover_post_types(): array {
+    global $wpdb;
+    $found = [];
+    foreach ( aspera_impreza_leftover_option_groups() as $group => $info ) {
+        if ( call_user_func( $info['installed'] ) ) continue;
+        $where = implode( ' OR ', array_fill( 0, count( $info['post_types'] ), 'post_type LIKE %s' ) );
+        $rows  = $wpdb->get_results( $wpdb->prepare(
+            "SELECT post_type, COUNT(*) AS n FROM {$wpdb->posts} WHERE {$where} GROUP BY post_type ORDER BY post_type",
+            $info['post_types']
+        ) );
+        foreach ( $rows as $row ) {
+            if ( post_type_exists( $row->post_type ) ) continue;
+            $found[ $row->post_type ] = [
+                'group'       => $group,
+                'label'       => $info['label'],
+                'count'       => (int) $row->n,
+                // Portfolio, testimonials en formulierinzendingen zijn inhoud van de
+                // klant, geen opmaak van het framework.
+                'has_content' => in_array( $row->post_type, [ 'us_portfolio', 'us_testimonial', 'us_cform_inbound' ], true ),
+            ];
+        }
+    }
+    return $found;
+}
+
+/**
+ * Postmeta-keys van een restant-groep met hun aantal rijen. ACF-velden die toevallig
+ * hetzelfde voorvoegsel hebben vallen erbuiten, samen met hun _-referentie.
+ *
+ * @return array<string,int> meta_key => aantal rijen
+ */
+function aspera_impreza_leftover_meta( string $group ): array {
+    global $wpdb;
+    $groups = aspera_impreza_leftover_option_groups();
+    if ( ! isset( $groups[ $group ] ) || call_user_func( $groups[ $group ]['installed'] ) ) return [];
+    $where = implode( ' OR ', array_fill( 0, count( $groups[ $group ]['meta'] ), 'meta_key LIKE %s' ) );
+    $rows  = $wpdb->get_results( $wpdb->prepare(
+        "SELECT meta_key, COUNT(*) AS n FROM {$wpdb->postmeta} WHERE {$where} GROUP BY meta_key ORDER BY meta_key",
+        $groups[ $group ]['meta']
+    ) );
+    $acf_refs = array_flip( $wpdb->get_col(
+        "SELECT DISTINCT meta_key FROM {$wpdb->postmeta} WHERE meta_key LIKE '\\_%' AND meta_value LIKE 'field\\_%'"
+    ) );
+    $keys = [];
+    foreach ( $rows as $row ) {
+        if ( isset( $acf_refs[ $row->meta_key ] ) || isset( $acf_refs[ '_' . $row->meta_key ] ) ) continue;
+        $keys[ $row->meta_key ] = (int) $row->n;
+    }
+    return $keys;
+}
+
+/**
+ * Legt rijen vast in een eigen option (autoload uit) vóór een verwijderactie.
+ * Boven 2 MB wordt niets bewaard, zodat de options-tabel niet volloopt.
+ *
+ * @return bool Of er een backup staat.
+ */
+function aspera_impreza_leftover_backup( string $option_name, array $data ): bool {
+    if ( strlen( maybe_serialize( $data ) ) > 2 * MB_IN_BYTES ) return false;
+    delete_option( $option_name );
+    return add_option( $option_name, [ 'created' => current_time( 'mysql' ) ] + $data, '', false );
+}
+
+/**
+ * Paden van mwai.log in het actieve thema en zijn parent. Detectie en fix lezen
+ * beide deze functie; de fix neemt geen pad uit de request aan.
+ *
+ * @return string[]
+ */
+function aspera_theme_mwai_logs(): array {
+    $paths = [];
+    foreach ( array_unique( [ get_stylesheet_directory(), get_template_directory() ] ) as $dir ) {
+        $path = $dir . '/mwai.log';
+        if ( is_file( $path ) ) $paths[] = $path;
+    }
+    return $paths;
 }
 
 /**
@@ -2335,14 +1043,17 @@ function aspera_acf_value_is_empty( $value ): bool {
  * Valideert een ACF field group op structuurfouten.
  * Gedeelde logica voor /acf/validate/{id} en /acf/validate/all.
  *
+ * @param int|string $group_id Post-ID, of de group key bij een groep uit Local JSON/PHP.
  * @return array{ fields: array, issues: array }
  */
-function aspera_validate_acf_group( int $group_id ): array {
+function aspera_validate_acf_group( $group_id ): array {
     $fields = acf_get_fields( $group_id );
     if ( ! $fields ) return [ 'fields' => [], 'issues' => [] ];
 
     // Bedient deze group precies één pagina? Dan is een leeg veld nergens anders in gebruik.
-    $single_post_id = aspera_acf_group_single_post( $group_id );
+    // Alleen voor groepen uit de database: in Local JSON (maatwerkthema) is een leeg veld
+    // doorgaans een optioneel veld, geen achterblijver.
+    $single_post_id = is_int( $group_id ) ? aspera_acf_group_single_post( $group_id ) : null;
 
     $all_keys = [];
     foreach ( $fields as $f ) {
@@ -2356,8 +1067,8 @@ function aspera_validate_acf_group( int $group_id ): array {
         $key  = $f['key']  ?? '';
         $type = $f['type'] ?? '';
 
-        // Ontbrekende naam — tab en accordion zijn by design naamloos
-        if ( ! in_array( $type, [ 'tab', 'accordion' ], true ) && empty( $name ) ) {
+        // Ontbrekende naam — tab, accordion en message zijn by design naamloos
+        if ( ! in_array( $type, [ 'tab', 'accordion', 'message' ], true ) && empty( $name ) ) {
             $issues[] = [
                 'type'  => 'missing_name',
                 'key'   => $key,
@@ -2440,257 +1151,6 @@ function aspera_validate_acf_group( int $group_id ): array {
 }
 
 /**
- * Valideert één kleurwaarde tegen het Impreza kleurbeleid.
- * Geeft null terug als de waarde correct is.
- * Geeft een array terug met 'rule', 'detail' en 'severity' als er een probleem is.
- *
- * Toegestaan:
- * - Leeg, transparent, inherit, initial, unset
- * - #fff, #ffffff, #000, #000000 (hardcoded wit/zwart)
- * - _varnaam die overeenkomt met een framework CSS var (whitelist)
- *
- * Fout:
- * - _bd795c — hex-code als var-naam (deprecated_hex_var)
- * - _cc1 / _rood — onbekende custom var-naam (deprecated_custom_var)
- * - #613912 — hardcoded hex anders dan wit/zwart (hardcoded_hex_color)
- *
- * Observatie:
- * - rgba(0,0,0,0.1) — native CSS kleur, mogelijk vervangbaar (rgba_color)
- *
- * @param string $value      De te valideren kleurwaarde
- * @param string $attr_name  Naam van het attribuut (voor rapportage)
- * @param array  $whitelist  Geldige Impreza var-namen (uit aspera_get_color_scheme)
- * @param array  $hex_map    Hex → var-namen mapping voor auto-suggesties
- */
-function aspera_validate_color_value( string $value, string $attr_name, array $whitelist, array $hex_map = [] ): ?array {
-
-    if ( $value === '' ) return null;
-
-    // Toegestane CSS keywords
-    if ( in_array( $value, [ 'transparent', 'inherit', 'initial', 'unset' ], true ) ) return null;
-
-    // rgba / hsla: observatie — niet per se fout, maar rapporteren
-    if ( preg_match( '/^rgba?\s*\(/i', $value ) || preg_match( '/^hsla?\s*\(/i', $value ) ) {
-        return [
-            'rule'     => 'rgba_color',
-            'detail'   => $attr_name . '="' . $value . '" — rgba/hsla waarde; mogelijk vervangbaar door een framework CSS var',
-            'severity' => 'observation',
-        ];
-    }
-
-    // #fff en #000 (alle varianten) zijn toegestaan als hardcoded
-    if ( in_array( strtolower( $value ), [ '#fff', '#ffffff', '#000', '#000000' ], true ) ) return null;
-
-    // Overige hardcoded hex
-    if ( preg_match( '/^#[0-9a-fA-F]{3,8}$/', $value ) ) {
-        $hex_key     = strtolower( $value );
-        $suggestions = isset( $hex_map[ $hex_key ] ) ? array_map( fn( $n ) => '_' . $n, $hex_map[ $hex_key ] ) : [];
-        $result      = [
-            'rule'     => 'hardcoded_hex_color',
-            'detail'   => $attr_name . '="' . $value . '" — hardcoded hex kleur; gebruik een framework CSS var',
-            'severity' => 'error',
-        ];
-        if ( ! empty( $suggestions ) ) {
-            $result['suggestion'] = implode( ' / ', $suggestions );
-        }
-        return $result;
-    }
-
-    // _ prefix: var-verwijzing
-    if ( isset( $value[0] ) && $value[0] === '_' ) {
-        $var_name = substr( $value, 1 );
-
-        // Geldig Impreza var
-        if ( in_array( $var_name, $whitelist, true ) ) return null;
-
-        // Bekende Impreza var buiten kleurenschema (uitzondering)
-        if ( in_array( $var_name, aspera_impreza_extra_vars(), true ) ) return null;
-
-        // Custom Color reference: _cc1, _cc2, etc. — vóór hex-check want cc+cijfer matcht hex-regex
-        if ( preg_match( '/^cc\d+$/', $var_name ) ) {
-            return [
-                'rule'     => 'deprecated_custom_var',
-                'detail'   => $attr_name . '="' . $value . '" — Custom Color referentie; vervang door een framework CSS var',
-                'severity' => 'warning',
-            ];
-        }
-
-        // Hex-code als var-naam: _bd795c, _fff, _000, etc.
-        if ( preg_match( '/^[0-9a-fA-F]{3,8}$/', $var_name ) ) {
-            $hex_key     = '#' . strtolower( $var_name );
-            $suggestions = isset( $hex_map[ $hex_key ] ) ? array_map( fn( $n ) => '_' . $n, $hex_map[ $hex_key ] ) : [];
-            $result      = [
-                'rule'     => 'deprecated_hex_var',
-                'detail'   => $attr_name . '="' . $value . '" — hex-code als CSS var; vervang door bijpassende framework CSS var',
-                'severity' => 'observation',
-            ];
-            if ( ! empty( $suggestions ) ) {
-                $result['suggestion'] = implode( ' / ', $suggestions );
-            }
-            return $result;
-        }
-
-        // Onbekende custom var: _cc1, _rood, _primair, etc.
-        return [
-            'rule'     => 'deprecated_custom_var',
-            'detail'   => $attr_name . '="' . $value . '" — onbekende custom CSS var; vervang door een framework CSS var',
-            'severity' => 'error',
-        ];
-    }
-
-    return null;
-}
-
-/**
- * Doorzoekt recursief een JSON-array op kleurkeys en verzamelt violations.
- * Wordt gebruikt voor us_header en us_grid_layout post_content.
- *
- * @param array    $data        Te doorzoeken data
- * @param WP_Post  $post        De post waaruit de data afkomstig is
- * @param array    $violations   Bijgewerkte violations array (by reference)
- * @param array    $observations Bijgewerkte observations array (by reference)
- * @param array    $whitelist    Geldige Impreza var-namen (uit aspera_get_color_scheme)
- * @param array    $hex_map      Hex → var-namen mapping voor auto-suggesties
- * @param string   $path         Huidige JSON-path voor rapportage
- */
-function aspera_find_color_violations_in_json( array $data, WP_Post $post, array &$violations, array &$observations, array $whitelist, array $hex_map = [], string $path = '' ): void {
-    foreach ( $data as $key => $value ) {
-        $current_path = $path !== '' ? $path . '.' . $key : (string) $key;
-
-        if ( is_array( $value ) ) {
-            // Skip element.css objecten — Design-tab CSS valt onder design_css_forbidden,
-            // niet onder hardcoded_hex_color (zou anders dubbele meldingen geven).
-            if ( $key === 'css' ) continue;
-            aspera_find_color_violations_in_json( $value, $post, $violations, $observations, $whitelist, $hex_map, $current_path );
-            continue;
-        }
-
-        if ( ! is_string( $value ) || $value === '' ) continue;
-
-        // Alleen keys die 'color' bevatten
-        if ( strpos( (string) $key, 'color' ) === false ) continue;
-
-        $issue = aspera_validate_color_value( $value, (string) $key, $whitelist, $hex_map );
-        if ( $issue === null ) continue;
-
-        $entry = [
-            'post_id'    => (int) $post->ID,
-            'post_type'  => $post->post_type,
-            'post_title' => $post->post_title,
-            'source'     => 'json',
-            'path'       => $current_path,
-            'attribute'  => (string) $key,
-            'value'      => $value,
-            'rule'       => $issue['rule'],
-            'detail'     => $issue['detail'],
-            'severity'   => $issue['severity'],
-        ];
-
-        if ( isset( $issue['suggestion'] ) ) {
-            $entry['suggestion'] = $issue['suggestion'];
-        }
-
-        if ( $issue['severity'] === 'observation' ) {
-            $observations[] = $entry;
-        } else {
-            $violations[] = $entry;
-        }
-    }
-}
-
-/**
- * Scant aanvullende kleurlocaties in us_grid_layout en us_header JSON die niet
- * door aspera_find_color_violations_in_json worden opgepikt:
- *
- * 1. Element-level `css` objecten — opgeslagen als URL-encoded JSON string per element,
- *    waardoor de recursieve scanner ze als string overslaat. Bevat CSS-properties als
- *    `background-color`, `color`, `border-color` etc.
- *
- * 2. Tegel-level `default.options.color_*` instellingen — direct in de tegel-config,
- *    bijv. `color_bg`, `color_text`, `color_border`.
- */
-function aspera_scan_grid_extended_colors( array $data, WP_Post $post, array &$violations, array &$observations, array $whitelist, array $hex_map ): void {
-
-    // ── 1. Element-level css objecten ────────────────────────────────────────
-    // Bewust overgeslagen: kleuren binnen element.css.{breakpoint}.* vallen onder
-    // design_css_forbidden (severity error op het hele Design-tab CSS-blok).
-    // Apart rapporteren als hardcoded_hex_color zou dubbele meldingen produceren
-    // voor wat conceptueel één probleem is.
-
-    // ── 2. Tegel-level default.options.color_* ───────────────────────────────
-    $options = $data['default']['options'] ?? null;
-    if ( ! is_array( $options ) ) return;
-
-    foreach ( $options as $key => $value ) {
-        if ( strpos( (string) $key, 'color' ) === false ) continue;
-        if ( ! is_string( $value ) || $value === '' ) continue;
-
-        $issue = aspera_validate_color_value( $value, (string) $key, $whitelist, $hex_map );
-        if ( $issue === null ) continue;
-
-        $entry = [
-            'post_id'    => (int) $post->ID,
-            'post_type'  => $post->post_type,
-            'post_title' => $post->post_title,
-            'source'     => 'json',
-            'path'       => 'default.options.' . $key,
-            'attribute'  => (string) $key,
-            'value'      => $value,
-            'rule'       => $issue['rule'],
-            'detail'     => $issue['detail'],
-            'severity'   => $issue['severity'],
-        ];
-        if ( isset( $issue['suggestion'] ) ) $entry['suggestion'] = $issue['suggestion'];
-        if ( $issue['severity'] === 'observation' ) $observations[] = $entry; else $violations[] = $entry;
-    }
-}
-
-/**
- * Doorzoekt recursief een gedecodeerd CSS-object (breakpoint → property → waarde)
- * op hardcoded of deprecated kleurwaarden.
- *
- * @param array   $data         Het gedecodeerde CSS-object
- * @param string  $element_key  Elementsleutel uit data[] (bijv. "vwrapper:2")
- * @param string  $path_prefix  Huidig pad voor rapportage (bijv. "css.default")
- */
-function aspera_scan_css_object_for_colors( array $data, string $element_key, string $path_prefix, WP_Post $post, array &$violations, array &$observations, array $whitelist, array $hex_map ): void {
-    foreach ( $data as $key => $value ) {
-        $current_path = $path_prefix . '.' . $key;
-
-        if ( is_array( $value ) ) {
-            aspera_scan_css_object_for_colors(
-                $value, $element_key, $current_path,
-                $post, $violations, $observations, $whitelist, $hex_map
-            );
-            continue;
-        }
-
-        if ( ! is_string( $value ) || $value === '' ) continue;
-
-        // Alleen CSS-properties met 'color' in de naam (color, background-color, border-color etc.)
-        if ( strpos( (string) $key, 'color' ) === false ) continue;
-
-        $issue = aspera_validate_color_value( $value, (string) $key, $whitelist, $hex_map );
-        if ( $issue === null ) continue;
-
-        $entry = [
-            'post_id'    => (int) $post->ID,
-            'post_type'  => $post->post_type,
-            'post_title' => $post->post_title,
-            'source'     => 'json',
-            'path'       => 'data.' . $element_key . '.' . $current_path,
-            'attribute'  => (string) $key,
-            'value'      => $value,
-            'rule'       => $issue['rule'],
-            'detail'     => $issue['detail'],
-            'severity'   => $issue['severity'],
-        ];
-        if ( isset( $issue['suggestion'] ) ) $entry['suggestion'] = $issue['suggestion'];
-        if ( $issue['severity'] === 'observation' ) $observations[] = $entry; else $violations[] = $entry;
-    }
-}
-
-/**
  * Geheime sleutel ophalen — eerst constant in wp-config.php, anders DB-option.
  * Constant zetten: define( 'ASPERA_SECRET_KEY', '...' ); in wp-config.php.
  * Voorkomt dat een DB-leak directe API-toegang geeft.
@@ -2709,28 +1169,14 @@ function aspera_get_secret_key(): string {
  */
 function aspera_get_endpoint_for_category( string $cat ): ?string {
     $map = [
-        'wpb'              => 'wpb/validate/all',
-        'grid'             => 'grid/validate',
-        'colors'           => 'colors/validate',
-        'forms'            => 'forms/validate',
         'plugins'          => 'plugins/validate',
         'cpt'              => 'cpt/validate',
         'db_tables'        => 'db/tables/validate',
-        'css'              => 'css/unused',
         'nav'              => 'nav/validate',
-        'wpb_modules'      => 'wpb/modules/validate',
-        'theme_breakpoints'=> 'theme/breakpoints',
-        'widgets'          => 'widgets/validate',
-        'wpb_templates'    => 'wpb/templates/validate',
         'taxonomy'         => 'taxonomy/validate',
-        'header_config'    => 'header/validate',
         'acf_fields'       => 'acf/validate/all',
         'meta_orphaned'    => 'meta/validate',
         'options_orphaned' => 'options/validate',
-        'naming'           => 'naming/validate',
-        'options_config'   => 'options/config/validate',
-        'acf_slugs'        => 'acf/validate/slugs',
-        'acf_locations'    => 'acf/validate/locations',
         'cache'            => 'cache/validate',
     ];
     return $map[ $cat ] ?? null;
@@ -2987,27 +1433,10 @@ function aspera_session_token_render(): void {
 }
 
 /**
- * Genereert het site-paspoort: een snapshot van templates, page blocks,
- * field groups, custom post types en option pages.
+ * Genereert het site-paspoort: een snapshot van field groups, custom post types en option pages.
  */
 function aspera_generate_passport(): array {
     global $wpdb;
-
-    $templates = get_posts( [
-        'post_type'      => 'us_content_template',
-        'post_status'    => 'publish',
-        'posts_per_page' => -1,
-        'orderby'        => 'title',
-        'order'          => 'ASC',
-    ] );
-
-    $page_blocks = get_posts( [
-        'post_type'      => 'us_page_block',
-        'post_status'    => 'publish',
-        'posts_per_page' => -1,
-        'orderby'        => 'title',
-        'order'          => 'ASC',
-    ] );
 
     $field_groups = [];
     if ( function_exists( 'acf_get_field_groups' ) ) {
@@ -3021,8 +1450,7 @@ function aspera_generate_passport(): array {
         }
     }
 
-    $exclude = [ 'us_content_template', 'us_page_block', 'us_header', 'us_grid_layout',
-                 'acf-field-group', 'acf-field', 'acf-ui-options-page', 'attachment' ];
+    $exclude = [ 'acf-field-group', 'acf-field', 'acf-ui-options-page', 'attachment' ];
     $cpts    = array_values( array_diff(
         array_keys( get_post_types( [ '_builtin' => false, 'public' => true ] ) ),
         $exclude
@@ -3036,12 +1464,10 @@ function aspera_generate_passport(): array {
     }
 
     return [
-        'format_version'     => 1,
+        'format_version'     => 2,
         'generated_at'       => current_time( 'Y-m-d H:i:s' ),
         'site_url'           => get_option( 'siteurl' ),
         'table_prefix'       => $wpdb->prefix,
-        'templates'          => array_map( fn( $p ) => [ 'id' => $p->ID, 'title' => $p->post_title ], $templates ),
-        'page_blocks'        => array_map( fn( $p ) => [ 'id' => $p->ID, 'title' => $p->post_title ], $page_blocks ),
         'field_groups'       => $field_groups,
         'custom_post_types'  => $cpts,
         'option_pages'       => $option_pages,
@@ -3051,14 +1477,14 @@ function aspera_generate_passport(): array {
 // Stale-vlag zetten bij relevante wijzigingen — autoload: no om geen paginabelasting te veroorzaken
 add_action( 'save_post', function ( int $post_id, WP_Post $post ) {
     if ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) return;
-    static $watch = [ 'us_content_template', 'us_page_block', 'acf-field-group', 'acf-ui-options-page' ];
+    static $watch = [ 'acf-field-group', 'acf-ui-options-page' ];
     if ( in_array( $post->post_type, $watch, true ) ) {
         update_option( 'aspera_passport_stale', '1', false );
     }
 }, 10, 2 );
 
 add_action( 'before_delete_post', function ( int $post_id ) {
-    static $watch = [ 'us_content_template', 'us_page_block', 'acf-field-group', 'acf-ui-options-page' ];
+    static $watch = [ 'acf-field-group', 'acf-ui-options-page' ];
     $type = get_post_type( $post_id );
     if ( $type && in_array( $type, $watch, true ) ) {
         update_option( 'aspera_passport_stale', '1', false );
@@ -3114,21 +1540,12 @@ function aspera_site_health_test(): array {
 
     // Categorie-overzicht opbouwen
     $cat_labels = [
-        'wpb'       => 'Structuur',
-        'grid'      => 'Grid- & header-elementen',
-        'colors'    => 'Kleuren',
-        'acf_slugs'     => 'ACF Slugs',
-        'acf_locations' => 'ACF Locatieregels',
-        'forms'         => 'Formulieren',
         'plugins'       => 'Plugins',
         'cpt'           => 'Custom Post Types',
         'db_tables'     => 'Database Tabellen',
         'options_orphaned' => 'Verweesde Options',
-        'options_config'   => 'Option pages — configuratie',
-        'naming'           => 'Naamgevingsconventies',
-        'theme_check'   => 'Framework configuratie',
+        'theme_check'   => 'Thema\'s',
         'wp_settings'   => 'WP Core configuratie',
-        'media'         => 'Media-instellingen',
         'cache'         => 'Cache',
         'smtp'          => 'SMTP',
         'security'      => 'Beveiliging',
@@ -4050,69 +2467,18 @@ add_action( 'wp_ajax_aspera_apply_fix', function () {
 
     $no_post_id_actions = [
         'delete_orphaned_meta', 'delete_orphaned_option', 'delete_wpforms_scheduled_actions',
-        'drop_orphaned_table', 'delete_orphaned_taxonomy', 'disable_wpb_modules',
+        'drop_orphaned_table', 'delete_orphaned_taxonomy',
         'delete_taxonomy_backup',
         'delete_orphaned_taxonomy_and_posts', 'delete_orphaned_post_type_posts',
         'delete_orphaned_plugin_options', 'delete_orphaned_plugin_meta', 'delete_cptui_data',
-        'set_theme_option', 'delete_impreza_leftover_options',
+        'delete_impreza_leftover_options', 'delete_impreza_leftover_posts', 'delete_impreza_leftover_meta',
+        'delete_theme_mwai_log',
     ];
     if ( ! $action || ( ! $post_id && ! in_array( $action, $no_post_id_actions, true ) ) ) {
         wp_send_json_error( 'Ongeldige parameters.' );
     }
 
     switch ( $action ) {
-        case 'set_theme_option':
-            // Alleen theme options met een vaste Aspera-standaard zijn fixbaar.
-            // De doelwaarde komt uit deze whitelist, nooit uit de request, zodat
-            // een gemanipuleerde POST geen willekeurige theme option kan zetten.
-            $allowed_theme_options = [
-                'schema_markup'              => 1,
-                'enable_additional_settings' => 0,
-            ];
-            $opt_key = sanitize_key( $_POST['theme_option'] ?? '' );
-            if ( ! isset( $allowed_theme_options[ $opt_key ] ) ) {
-                wp_send_json_error( 'Theme option "' . $opt_key . '" is niet fixbaar.' );
-            }
-            $target_value = $allowed_theme_options[ $opt_key ];
-
-            // Re-verify tegen de live waarde: de audit kan verouderd zijn.
-            $usof_fix_raw  = get_option( 'usof_options_Impreza', [] );
-            $usof_fix_opts = is_array( $usof_fix_raw )
-                ? $usof_fix_raw
-                : ( is_string( $usof_fix_raw ) ? maybe_unserialize( $usof_fix_raw ) : [] );
-            if ( ! is_array( $usof_fix_opts ) || empty( $usof_fix_opts ) ) {
-                wp_send_json_error( 'usof_options_Impreza niet gevonden of ongeldig.' );
-            }
-            if ( (int) ( $usof_fix_opts[ $opt_key ] ?? -1 ) === $target_value ) {
-                wp_send_json_error( 'Verificatie mislukt: "' . $opt_key . '" staat al op ' . $target_value . '. Voer audit opnieuw uit.' );
-            }
-
-            // us_update_option laat het framework zelf opslaan (usof_before_save /
-            // usof_after_save), zodat afgeleide caches meelopen. Die functie doet
-            // niets als de key nog niet bestaat, vandaar de fallback.
-            $fix_saved = false;
-            if ( function_exists( 'us_update_option' ) ) {
-                $fix_saved = (bool) us_update_option( $opt_key, $target_value );
-            }
-            if ( ! $fix_saved ) {
-                $usof_fix_opts[ $opt_key ] = $target_value;
-                $fix_saved = (bool) update_option( 'usof_options_Impreza', $usof_fix_opts, true );
-            }
-            if ( ! $fix_saved ) {
-                wp_send_json_error( 'Opslaan van theme option "' . $opt_key . '" mislukt.' );
-            }
-            wp_send_json_success( [ 'message' => 'Theme option "' . $opt_key . '" op ' . $target_value . ' gezet.' ] );
-            break;
-
-        case 'delete_field_group':
-            $post = get_post( $post_id );
-            if ( ! $post || $post->post_type !== 'acf-field-group' ) {
-                wp_send_json_error( 'Field group niet gevonden.' );
-            }
-            wp_trash_post( $post_id );
-            wp_send_json_success( [ 'message' => 'Field group "' . $post->post_title . '" verplaatst naar prullenbak.' ] );
-            break;
-
         case 'delete_orphaned_meta':
             global $wpdb;
             $meta_key = sanitize_text_field( $_POST['meta_key'] ?? '' );
@@ -4243,73 +2609,6 @@ add_action( 'wp_ajax_aspera_apply_fix', function () {
             wp_send_json_success( [
                 'message' => $deleted_actions . ' WPForms scheduled action(s) verwijderd, ' . $deleted_logs . ' loggegevens.',
             ] );
-            break;
-
-        case 'add_attribute':
-        case 'remove_attribute':
-        case 'replace_value':
-            $before = wp_unslash( $_POST['before'] ?? '' );
-            $after  = wp_unslash( $_POST['after'] ?? '' );
-            if ( $before === '' ) {
-                wp_send_json_error( 'before-waarde ontbreekt.' );
-            }
-            $post = get_post( $post_id );
-            if ( ! $post ) {
-                wp_send_json_error( 'Post niet gevonden.' );
-            }
-            if ( strpos( $post->post_content, $before ) === false ) {
-                wp_send_json_error( 'Shortcode niet gevonden in post_content — mogelijk al gewijzigd.' );
-            }
-            $new_content = str_replace( $before, $after, $post->post_content );
-            wp_update_post( [ 'ID' => $post_id, 'post_content' => $new_content ] );
-            wp_send_json_success( [ 'message' => 'Shortcode bijgewerkt in post #' . $post_id . '.' ] );
-            break;
-
-        // Zet de zes responsive-breakpoint-attributen van één lijst-element goed.
-        //
-        // De browser levert alleen post_id en de shortcode die hersteld moet worden;
-        // de nieuwe waarden worden hier opnieuw berekend en NIET uit de POST-body
-        // overgenomen. Anders zou deze handler een generiek herschrijf-eindpunt voor
-        // willekeurige shortcode-attributen zijn (handboek sectie 8). Om dezelfde
-        // reden wordt de meegegeven shortcode eerst getoetst: alleen een openingstag
-        // van een element dat de responsive-opties daadwerkelijk kent, mag geraakt
-        // worden.
-        case 'set_responsive_breakpoints':
-            $before = wp_unslash( $_POST['before'] ?? '' );
-            if ( $before === '' ) {
-                wp_send_json_error( 'before-waarde ontbreekt.' );
-            }
-            if ( ! preg_match( '/^\[(\w+)((?:"[^"]*"|\'[^\']*\'|[^\]])*)\]$/', $before, $sc_m )
-                || ! in_array( $sc_m[1], ASPERA_RESPONSIVE_LIST_TAGS, true ) ) {
-                wp_send_json_error( 'Deze fix werkt alleen op een lijst-element met responsive-opties.' );
-            }
-            $bp_theme = aspera_theme_breakpoints();
-            if ( $bp_theme === null ) {
-                wp_send_json_error( 'Theme options bevatten geen bruikbare laptops-, tablets- en mobiles-breakpoint.' );
-            }
-            $post = get_post( $post_id );
-            if ( ! $post ) {
-                wp_send_json_error( 'Post niet gevonden.' );
-            }
-            if ( strpos( $post->post_content, $before ) === false ) {
-                wp_send_json_error( 'Shortcode niet gevonden in post_content — mogelijk al gewijzigd.' );
-            }
-
-            $expected = aspera_responsive_expected( $bp_theme );
-
-            $after = $before;
-            foreach ( $expected as $slot => $width ) {
-                $after = aspera_sc_set_attr( $after, 'breakpoint_' . $slot . '_width', $width . 'px' );
-            }
-            if ( $after === $before ) {
-                wp_send_json_success( [ 'message' => 'Breakpoint-breedtes stonden al conform de standaard in post #' . $post_id . '.' ] );
-            }
-
-            $new_content = str_replace( $before, $after, $post->post_content );
-            wp_update_post( [ 'ID' => $post_id, 'post_content' => $new_content ] );
-            wp_send_json_success( [ 'message' => 'Breakpoint-breedtes gezet op '
-                . $expected[1] . 'px, ' . $expected[2] . 'px en ' . $expected[3]
-                . 'px in post #' . $post_id . '; kolomaantallen ongewijzigd.' ] );
             break;
 
         case 'enable_page_link_allow_null':
@@ -4530,6 +2829,62 @@ add_action( 'wp_ajax_aspera_apply_fix', function () {
             wp_send_json_success( [ 'message' => $il_msg ] );
             break;
 
+        case 'delete_impreza_leftover_posts':
+            global $wpdb;
+            $ip_type  = sanitize_key( $_POST['post_type'] ?? '' );
+            $ip_types = aspera_impreza_leftover_post_types();
+            if ( ! isset( $ip_types[ $ip_type ] ) ) {
+                wp_send_json_error( 'Post type "' . $ip_type . '" is geen restant van Impreza of WPBakery (meer). Voer audit opnieuw uit.' );
+            }
+            $ip_backup_name = 'aspera_impreza_posts_backup_' . $ip_type;
+            $ip_has_backup  = aspera_impreza_leftover_backup( $ip_backup_name, [
+                'posts'    => $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$wpdb->posts} WHERE post_type = %s", $ip_type ), ARRAY_A ),
+                'postmeta' => $wpdb->get_results( $wpdb->prepare(
+                    "SELECT pm.* FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.post_type = %s", $ip_type
+                ), ARRAY_A ),
+            ] );
+            $ip_deleted = aspera_delete_posts_by_type( $ip_type );
+            wp_send_json_success( [ 'message' => $ip_deleted . ' van ' . $ip_types[ $ip_type ]['count'] . ' post(s) van type "' . $ip_type . '" verwijderd.'
+                . ( $ip_has_backup
+                    ? ' Backup staat in option "' . $ip_backup_name . '" (autoload uit); verwijder die na controle.'
+                    : ' LET OP: geen backup gemaakt, de data is groter dan 2 MB.' ) ] );
+            break;
+
+        case 'delete_impreza_leftover_meta':
+            global $wpdb;
+            $im_group = sanitize_key( $_POST['group'] ?? '' );
+            $im_keys  = array_map( 'strval', array_keys( aspera_impreza_leftover_meta( $im_group ) ) );
+            if ( empty( $im_keys ) ) {
+                wp_send_json_error( 'Geen restant-postmeta meer gevonden voor deze groep.' );
+            }
+            $im_in          = implode( ',', array_fill( 0, count( $im_keys ), '%s' ) );
+            $im_backup_name = 'aspera_impreza_meta_backup_' . $im_group;
+            $im_has_backup  = aspera_impreza_leftover_backup( $im_backup_name, [
+                'postmeta' => $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$wpdb->postmeta} WHERE meta_key IN ($im_in)", $im_keys ), ARRAY_A ),
+            ] );
+            $im_deleted = (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->postmeta} WHERE meta_key IN ($im_in)", $im_keys ) );
+            wp_cache_flush();
+            wp_send_json_success( [ 'message' => $im_deleted . ' postmeta-rij(en) verwijderd.'
+                . ( $im_has_backup
+                    ? ' Backup staat in option "' . $im_backup_name . '" (autoload uit); verwijder die na controle.'
+                    : ' LET OP: geen backup gemaakt, de data is groter dan 2 MB.' ) ] );
+            break;
+
+        case 'delete_theme_mwai_log':
+            $log_paths = aspera_theme_mwai_logs();
+            if ( empty( $log_paths ) ) {
+                wp_send_json_success( [ 'message' => 'mwai.log was al verwijderd.' ] );
+            }
+            foreach ( $log_paths as $log_path ) {
+                wp_delete_file( $log_path );
+                clearstatcache( true, $log_path );
+                if ( is_file( $log_path ) ) {
+                    wp_send_json_error( 'Verwijderen van ' . basename( dirname( $log_path ) ) . '/mwai.log is mislukt (bestandsrechten?).' );
+                }
+            }
+            wp_send_json_success( [ 'message' => 'mwai.log verwijderd uit de themamap.' ] );
+            break;
+
         case 'delete_orphaned_plugin_meta':
             global $wpdb;
             $meta_prefix = sanitize_text_field( $_POST['prefix'] ?? '' );
@@ -4563,31 +2918,6 @@ add_action( 'wp_ajax_aspera_apply_fix', function () {
             wp_send_json_success( [ 'message' => 'CPTUI post_types-data verwijderd uit wp_options.' ] );
             break;
 
-        case 'disable_wpb_modules':
-            $current_raw = get_option( 'wpb_js_modules', '' );
-            $current     = ( is_string( $current_raw ) && $current_raw !== '' ) ? json_decode( $current_raw, true ) : null;
-            if ( ! is_array( $current ) ) {
-                $current = [
-                    'vc-seo'                => true,
-                    'vc-ai'                 => true,
-                    'vc-automapper'         => true,
-                    'vc-custom-js'          => true,
-                    'vc-custom-css'         => true,
-                    'vc-post-custom-layout' => true,
-                    'vc-scroll-to-element'  => true,
-                    'vc-color-picker'       => true,
-                    'vc-typography'         => true,
-                ];
-            }
-            $active_count = 0;
-            foreach ( $current as $mod_key => $mod_val ) {
-                if ( $mod_val === true ) $active_count++;
-                $current[ $mod_key ] = false;
-            }
-            update_option( 'wpb_js_modules', wp_json_encode( $current ) );
-            wp_send_json_success( [ 'message' => $active_count . ' WPBakery Module Manager module(s) uitgeschakeld.' ] );
-            break;
-
         default:
             wp_send_json_error( 'Onbekende fix-actie: ' . $action );
     }
@@ -4608,19 +2938,7 @@ function aspera_get_violation_admin_link( string $category, string $rule, $post_
     $pid = (int) $post_id;
     if ( $pid > 0 ) {
         switch ( $category ) {
-            case 'wpb':
-            case 'grid':
-            case 'forms':
-            case 'colors':
-            case 'naming':
-            case 'header_config':
-            case 'wpb_modules':
-            case 'wpb_templates':
-                $url = get_edit_post_link( $pid, 'raw' );
-                if ( $url ) return [ 'url' => $url, 'title' => 'Open bewerk-pagina' ];
-                break;
             case 'acf_fields':
-            case 'acf_locations':
                 $url = get_edit_post_link( $pid, 'raw' );
                 if ( $url ) return [ 'url' => $url, 'title' => 'Open field group' ];
                 break;
@@ -4641,12 +2959,6 @@ function aspera_get_violation_admin_link( string $category, string $rule, $post_
         case 'nav':
             return [ 'url' => admin_url( 'nav-menus.php' ), 'title' => "Menu's" ];
 
-        case 'widgets':
-            return [ 'url' => admin_url( 'widgets.php' ), 'title' => 'Widgets' ];
-
-        case 'colors':
-            return [ 'url' => admin_url( 'themes.php?page=us-theme-options&panel=colors' ), 'title' => 'Framework colors' ];
-
         case 'cache':
             return [ 'url' => admin_url( 'options-general.php?page=wpfastestcacheoptions' ), 'title' => 'WP Fastest Cache' ];
 
@@ -4665,45 +2977,13 @@ function aspera_get_violation_admin_link( string $category, string $rule, $post_
             return [ 'url' => admin_url( 'admin.php?page=' . $sec_tab ), 'title' => 'All-In-One Security' ];
 
         case 'theme_check':
-            switch ( $rule ) {
-                case 'impreza_license_inactive':
-                case 'impreza_license_dev_activated':
-                    return [ 'url' => admin_url( 'themes.php?page=us-license-activation' ), 'title' => 'Framework license' ];
-                case 'theme_recaptcha_site_key_missing':
-                case 'theme_recaptcha_secret_key_missing':
-                case 'theme_optimize_assets_disabled':
-                case 'theme_additional_settings_enabled':
-                case 'theme_schema_markup_disabled':
-                case 'theme_sidebar_titlebar_enabled':
-                case 'theme_gfonts_merge_disabled':
-                    return [ 'url' => admin_url( 'themes.php?page=us-theme-options&panel=advanced' ), 'title' => 'Framework theme options' ];
-                default:
-                    return [ 'url' => admin_url( 'themes.php' ), 'title' => 'Themes' ];
-            }
-
-        case 'media':
-            switch ( $rule ) {
-                case 'wp_image_size_nonzero':
-                case 'wp_thumbnail_crop_enabled':
-                    return [ 'url' => admin_url( 'options-media.php' ), 'title' => 'Media settings' ];
-                default:
-                    return [ 'url' => admin_url( 'themes.php?page=us-theme-options&panel=advanced' ), 'title' => 'Framework theme options' ];
-            }
-
-        case 'wpb_modules':
-            if ( $rule === 'beheerder_post_types_not_disabled' ) {
-                return [ 'url' => admin_url( 'admin.php?page=vc-roles' ), 'title' => 'WPBakery Role Manager' ];
-            }
-            return null;
+            return [ 'url' => admin_url( 'themes.php' ), 'title' => 'Themes' ];
 
         case 'wp_settings':
             switch ( $rule ) {
                 case 'search_engine_noindex':
-                case 'posts_per_page_invalid':
-                case 'posts_per_rss_invalid':
                 case 'homepage_on_latest_posts':
                 case 'homepage_missing':
-                case 'homepage_unexpected_title':
                     return [ 'url' => admin_url( 'options-reading.php' ), 'title' => 'Reading settings' ];
                 case 'permalink_structure_invalid':
                     return [ 'url' => admin_url( 'options-permalink.php' ), 'title' => 'Permalinks' ];
@@ -4734,33 +3014,18 @@ function aspera_get_rules_per_category(): array {
     static $reg = null;
     if ( $reg !== null ) return $reg;
     $reg = [
-        'wpb' => [ 'hardcoded_label','hardcoded_text','hardcoded_text_no_dynamic_support','hardcoded_image','hardcoded_link','empty_style_attr','missing_hide_empty','missing_color_link','missing_hide_with_empty_link','css_forbidden','design_css_forbidden','wrong_option_syntax','missing_acf_link','wrong_link_field_prefix','missing_el_class','missing_remove_rows','parent_row_with_siblings','hardcoded_bg_image','hardcoded_bg_video','wrong_bg_video_disable_width','redundant_row_height','empty_btn_style','responsive_breakpoint_width_mismatch','scroll_effect_forbidden','vc_video_wrong_attribute','missing_columns_reverse','unexpected_columns_reverse','columns_reverse_single_column','wpforms_deprecated','animate_detected','responsive_hide_detected','duplicate_acf_fields','unknown_acf_field','us_image_wrong_size' ],
-        'grid' => [ 'image_lazy_loading_enabled','image_missing_homepage_link','image_has_ratio','image_has_style','image_wrong_size','hardcoded_border_radius','hardcoded_element_text' ],
-        'colors' => [ 'deprecated_hex_var','deprecated_custom_var','hardcoded_hex_color','deprecated_theme_var','unknown_theme_var','rgba_color' ],
-        'forms' => [ 'cform_inbound_disabled','missing_receiver_email','hardcoded_receiver_email','missing_button_text','hardcoded_button_text','empty_button_style','missing_success_message','hardcoded_success_message','missing_email_subject','missing_email_message','missing_field_list','missing_recaptcha','missing_email_field','wrong_email_field_type','empty_option_field' ],
-        'plugins' => [ 'extra_plugin','maintenance_mode_active' ],
-        'cpt' => [ 'missing_rest','default_icon','duplicate_icon','empty_labels','unexpected_supports','missing_title_support','nav_menus_no_frontend','cptui_leftover','cpt_slug_missing_suffix','cpt_can_export_enabled','plural_singular_identical' ],
-        'db_tables' => [ 'orphaned_table','unknown_table','orphaned_post_type','orphaned_plugin_options','impreza_leftover_options','orphaned_plugin_meta','wpo_schedule_disabled','wpo_schedule_wrong_interval','wpo_cleanup_task_missing' ],
-        'css' => [ 'unused_css_class','wrong_css_prefix' ],
-        'nav' => [ 'unused_nav_menu','broken_menu_reference','invalid_menu_name','mismatched_menu_placement','external_link_no_target_blank','page_not_in_menu','custom_menu_label' ],
-        'wpb_modules' => [ 'wpb_post_custom_css','wpb_post_custom_js','wpb_module_active','beheerder_post_types_not_disabled' ],
-        'theme_breakpoints' => [ 'breakpoint_mobile_group_mismatch','breakpoint_order_invalid','breakpoint_convention_deviation','breakpoint_exceeds_content_width','laptops_breakpoint_mismatch' ],
-        'widgets' => [ 'widgetised_sidebar_in_template','extra_widget_area','default_sidebar_not_empty','active_widget_text','active_widget_nav_menu','active_widget_other' ],
-        'wpb_templates' => [ 'wpb_saved_templates' ],
+        'plugins' => [ 'impreza_component_installed','extra_plugin','maintenance_mode_active' ],
+        'cpt' => [ 'empty_labels','unexpected_supports','missing_title_support','nav_menus_no_frontend','cptui_leftover' ],
+        'db_tables' => [ 'orphaned_table','unknown_table','orphaned_post_type','orphaned_plugin_options','impreza_leftover_options','impreza_leftover_posts','impreza_leftover_meta','orphaned_plugin_meta','wpo_schedule_disabled','wpo_schedule_wrong_interval','wpo_cleanup_task_missing' ],
+        'nav' => [ 'unused_nav_menu','external_link_no_target_blank' ],
         'taxonomy' => [ 'orphaned_taxonomy','orphaned_taxonomy_has_dependencies','taxonomy_backup_present' ],
-        'header_config' => [ 'custom_breakpoint_invalid_order','custom_breakpoint_exceeds_content_width','custom_breakpoint_active','orientation_vertical_forbidden','menu_mobile_always','menu_mobile_exceeds_content_width','menu_mobile_behavior_not_label_and_arrow','menu_mobile_icon_size_too_large','menu_mobile_icon_size_inconsistent','menu_align_edges_enabled','scroll_breakpoint_inconsistent','centering_missing','centering_unexpected','header_element_unused' ],
-        'acf_fields' => [ 'missing_name','broken_conditional_reference','mixed_choice_key_types','wysiwyg_media_upload_enabled','page_link_missing_allow_null','wrong_group_name_prefix','unused_acf_field' ],
-        'acf_locations' => [ 'orphaned_location_taxonomy','orphaned_location_term','empty_location_term' ],
-        'meta_orphaned' => [ 'orphaned_meta','orphaned_meta_in_templates','orphaned_meta_slug_mismatch','orphaned_meta_slug_mismatch_in_templates','stale_meta_field_key' ],
+        'acf_fields' => [ 'missing_name','broken_conditional_reference','mixed_choice_key_types','wysiwyg_media_upload_enabled','page_link_missing_allow_null','unused_acf_field' ],
+        'meta_orphaned' => [ 'orphaned_meta','orphaned_meta_slug_mismatch','stale_meta_field_key' ],
         'options_orphaned' => [ 'orphaned_option' ],
-        'naming' => [ 'wrong_template_prefix','wrong_block_prefix','deprecated_page_block_term' ],
-        'options_config' => [ 'wrong_option_slug','wrong_option_position','wrong_option_icon' ],
-        'acf_slugs' => [ 'missing_number','wrong_opt_format','wrong_cpt_format','wrong_page_format','wrong_cpt_format_multi','wrong_page_format_multi' ],
-        'theme_check' => [ 'wrong_active_theme','impreza_license_inactive','impreza_license_dev_activated','unauthorized_installed_theme','theme_recaptcha_site_key_missing','theme_recaptcha_secret_key_missing','theme_optimize_assets_disabled','theme_additional_settings_enabled','theme_schema_markup_disabled','theme_sidebar_titlebar_enabled','theme_gfonts_merge_disabled' ],
-        'media' => [ 'image_sizes_registered','big_image_threshold_wrong','delete_unused_images_disabled','wp_image_size_nonzero','wp_thumbnail_crop_enabled' ],
-        'wp_settings' => [ 'search_engine_noindex','missing_favicon','permalink_structure_invalid','posts_per_page_invalid','posts_per_rss_invalid','homepage_on_latest_posts','homepage_missing','homepage_unexpected_title','date_format_invalid','timezone_invalid','site_language_invalid','start_of_week_invalid','default_role_invalid','users_can_register_enabled','admin_email_invalid','php_version_critical','php_version_outdated','php_memory_limit_low','orphaned_wpforms_scheduled_actions' ],
+        'theme_check' => [ 'unauthorized_installed_theme','theme_mwai_log_present' ],
+        'wp_settings' => [ 'search_engine_noindex','missing_favicon','permalink_structure_invalid','homepage_on_latest_posts','homepage_missing','date_format_invalid','timezone_invalid','site_language_invalid','start_of_week_invalid','default_role_invalid','users_can_register_enabled','admin_email_invalid','php_version_critical','php_version_outdated','php_memory_limit_low','orphaned_wpforms_scheduled_actions' ],
         'smtp' => [ 'smtp_plugin_inactive','smtp_announcements_visible','smtp_dashboard_widget_visible','smtp_summary_email_enabled','smtp_brevo_api_key_missing','smtp_from_email_not_forced','smtp_from_name_not_forced','smtp_mailer_not_allowed','smtp_do_not_send_enabled','smtp_delivery_errors_hidden','smtp_usage_tracking_enabled','smtp_optimize_sending_enabled' ],
-        'cache' => [ 'cache_disabled','cache_preload_disabled','cache_preload_homepage_missing','cache_preload_post_missing','cache_preload_page_missing','cache_preload_cpt_missing','cache_preload_threads_missing','cache_preload_restart_missing','cache_purge_on_new_post_missing','cache_purge_on_update_post_missing','cache_minify_html_disabled','cache_minify_css_disabled','cache_combine_css_disabled','cache_minify_js_enabled','cache_combine_js_enabled','cache_gzip_disabled','cache_browser_caching_disabled','cache_emojis_enabled','cache_mobile_theme_enabled','cache_logged_in_user_enabled','cache_timeout_missing','cache_timeout_not_daily','cache_timeout_scope_partial','cache_language_not_english','cache_toolbar_admin_only_missing' ],
+        'cache' => [ 'cache_disabled','cache_preload_disabled','cache_preload_homepage_missing','cache_preload_post_missing','cache_preload_page_missing','cache_preload_cpt_missing','cache_preload_threads_missing','cache_preload_restart_missing','cache_purge_on_new_post_missing','cache_purge_on_update_post_missing','cache_minify_html_disabled','cache_minify_css_disabled','cache_combine_css_disabled','cache_minify_js_enabled','cache_combine_js_enabled','cache_gzip_disabled','cache_browser_caching_disabled','cache_mobile_theme_enabled','cache_logged_in_user_enabled','cache_timeout_missing','cache_timeout_not_daily','cache_timeout_scope_partial','cache_language_not_english','cache_toolbar_admin_only_missing' ],
         'security' => array_keys( aspera_security_rules() ),
     ];
     return $reg;
@@ -4788,7 +3053,6 @@ function aspera_get_rule_context(): array {
         'cache_combine_js_enabled' => [ 'label' => 'Combine JS staat aan (moet uit)', 'explanation' => 'Combine JS breekt vaak reCAPTCHA en formulier-scripts; voor Aspera-sites bewust uit.', 'action' => 'WP Fastest Cache > Settings > Combine JS uitvinken.' ],
         'cache_gzip_disabled' => [ 'label' => 'Gzip-compressie uit', 'explanation' => 'Server-output wordt niet gecomprimeerd; tragere transfer.', 'action' => 'WP Fastest Cache > Settings > vink "Gzip" aan.' ],
         'cache_browser_caching_disabled' => [ 'label' => 'Browser caching uit', 'explanation' => 'Browsers krijgen geen cache-headers; statics moeten elke keer opnieuw geladen.', 'action' => 'WP Fastest Cache > Settings > vink "Leverage Browser Caching" aan.' ],
-        'cache_emojis_enabled' => [ 'label' => 'Emoji-script wordt geladen', 'explanation' => 'WP-emoji-fallback-script (~17KB) wordt op elke pagina geladen; nutteloos voor moderne browsers.', 'action' => 'WP Fastest Cache > Settings > vink "Disable Emojis" aan.' ],
         'cache_mobile_theme_enabled' => [ 'label' => 'Aparte mobiele cache aan (moet uit)', 'explanation' => 'Aparte mobile cache is voor sites met aparte mobiele theme; niet van toepassing bij responsive design.', 'action' => 'WP Fastest Cache > Settings > "Mobile Theme" uitvinken.' ],
         'cache_logged_in_user_enabled' => [ 'label' => 'Cache voor ingelogde users aan', 'explanation' => 'Cachen voor ingelogde users veroorzaakt cross-user-leaks (mini-cart, account-data, nonces) en is een privacy/security-risico, vooral bij WooCommerce.', 'action' => 'WP Fastest Cache > Settings > "Logged-in Users" uitvinken.' ],
         'cache_timeout_missing' => [ 'label' => 'Geen cache-timeout ingesteld', 'explanation' => 'Zonder timeout-rule blijft cache oneindig staan; stale content op stille content-mutaties (widgets, menu).', 'action' => 'WP Fastest Cache > Delete Cache > Timeout Rules > voeg dagelijkse "all/all" rule toe op 00:00.' ],
@@ -4798,14 +3062,7 @@ function aspera_get_rule_context(): array {
         'cache_toolbar_admin_only_missing' => [ 'label' => 'Admin-toolbar niet beperkt tot beheerder', 'explanation' => 'Cache-toolbar is voor andere user-rollen zichtbaar; klanten zien admin-tooling.', 'action' => 'WP Fastest Cache > Toolbar > activeer "Admin only".' ],
 
         // ── ACF slugs / cross-context ─────────────────────────────────────
-        'wrong_cpt_format' => [ 'label' => 'ACF-veldnaam mist CPT-prefix', 'explanation' => 'Een veld dat alleen op één CPT gebruikt wordt hoort de format "<cpt>_<context>_<num>" te volgen (bv. "casinovestiging_blok_1").', 'action' => 'Hernoem het veld in ACF zodat het start met de CPT-slug.' ],
-        'wrong_cpt_format_multi' => [ 'label' => 'ACF-veld in meerdere field groups (cross-context)', 'explanation' => 'Een veld komt in 2+ field groups voor over verschillende post types. Normaal bij hergebruik (bv. "afbeelding_block_1" op meerdere CPTs). Als observation gemeld omdat geen CPT-prefix nodig is.', 'action' => 'Bevestigen dat cross-context bewust is. Geen actie tenzij onbedoelde duplicatie.' ],
-        'wrong_page_format' => [ 'label' => 'ACF-veldnaam voor pagina mist juiste prefix', 'explanation' => 'Pagina-specifieke velden horen format "p_<context>_<num>" te volgen.', 'action' => 'Hernoem het veld in ACF.' ],
-        'wrong_page_format_multi' => [ 'label' => 'ACF-veld op meerdere pages (cross-context)', 'explanation' => 'Een veld wordt op meerdere pages gebruikt; geen p_-prefix vereist.', 'action' => 'Bevestigen dat cross-page-gebruik bewust is.' ],
-        'wrong_opt_format' => [ 'label' => 'ACF option page veldnaam mist opt_-prefix', 'explanation' => 'Velden op een ACF option page horen "opt_<naam>" te zijn.', 'action' => 'Hernoem het veld in ACF.' ],
-        'missing_number' => [ 'label' => 'ACF-veldnaam mist volgnummer', 'explanation' => 'Veldnaam eindigt niet op "_<nummer>" — Aspera-conventie vereist volgnummer voor sortering en uniciteit.', 'action' => 'Hernoem het veld met _1, _2 etc. aan het einde.' ],
         'missing_name' => [ 'label' => 'ACF-veld zonder naam', 'explanation' => 'Field heeft geen naam-attribuut.', 'action' => 'Open de field group in ACF en geef het veld een naam.' ],
-        'wrong_group_name_prefix' => [ 'label' => 'ACF field group naam zonder juiste prefix', 'explanation' => 'Field group naam volgt niet de Aspera prefix-conventie (CPT/Page/Opt).', 'action' => 'Hernoem de field group in ACF.' ],
         'broken_conditional_reference' => [ 'label' => 'ACF conditional logic verwijst naar niet-bestaand veld', 'explanation' => 'Een veld heeft conditional-logic die wijst naar een veld dat niet (meer) bestaat.', 'action' => 'Open de field group, los de conditional logic op (verwijder of pas aan).' ],
         'mixed_choice_key_types' => [ 'label' => 'ACF select-veld met gemixte key-types', 'explanation' => 'Choices in een select hebben deels numerieke deels string-keys; lastig te queryen.', 'action' => 'Standaardiseer choice-keys (alle string of alle numeriek).' ],
         'wysiwyg_media_upload_enabled' => [ 'label' => 'ACF wysiwyg met media-upload aan', 'explanation' => 'Een wysiwyg-veld laat media-upload toe; klanten kunnen ongecontroleerd images plaatsen.', 'action' => 'ACF veld > Toolbar > zet "Media Upload" uit.' ],
@@ -4813,9 +3070,7 @@ function aspera_get_rule_context(): array {
 
         // ── Orphaned ─────────────────────────────────────────────────────
         'orphaned_meta' => [ 'label' => 'Verweesde post-meta', 'explanation' => 'Een meta_key wordt nergens meer in field groups, templates of code gerefereerd; alleen historische data in postmeta.', 'action' => 'Beoordeel of de meta verwijderd kan; gebruik fix-button om alle rijen te verwijderen.' ],
-        'orphaned_meta_in_templates' => [ 'label' => 'Verweesde meta in templates', 'explanation' => 'Een meta_key komt nog voor in WPBakery-templates ondanks dat de field group hem niet meer kent.', 'action' => 'Verwijder de referentie uit de template eerst, dan meta opruimen.' ],
-        'orphaned_meta_slug_mismatch' => [ 'label' => 'Meta-key hoort niet bij zijn veld', 'explanation' => 'De _-referentie wijst naar een bestaand ACF-veld, maar de meta_key komt niet overeen met de slug van dat veld en is ook geen repeater- of flexible-rij ervan. Ontstaat bij een hernoemd, verwijderd of gedupliceerd veld: de oude meta-rij blijft achter met een referentie naar het overgebleven veld.', 'action' => 'Controleer of de data nog ergens gebruikt wordt; gebruik de fix-button om de rijen en de _-referentie te verwijderen.' ],
-        'orphaned_meta_slug_mismatch_in_templates' => [ 'label' => 'Afwijkende meta-key in templates', 'explanation' => 'Een meta_key hoort niet bij het veld waarnaar zijn referentie wijst, maar komt nog wel voor in WPBakery-templates.', 'action' => 'Verwijder of corrigeer de referentie in de template eerst, dan pas de meta opruimen.' ],
+        'orphaned_meta_slug_mismatch' => [ 'label' => 'Meta-key hoort niet bij zijn veld', 'explanation' => 'De _-referentie wijst naar een bestaand ACF-veld, maar de meta_key komt niet overeen met de slug van dat veld en is ook geen repeater-, flexible- of groepsrij ervan. Ontstaat bij een hernoemd, verwijderd of gedupliceerd veld: de oude meta-rij blijft achter met een referentie naar het overgebleven veld.', 'action' => 'Controleer of de data nog ergens gebruikt wordt; gebruik de fix-button om de rijen en de _-referentie te verwijderen.' ],
         'stale_meta_field_key' => [ 'label' => 'Verouderde field key referentie', 'explanation' => 'Een veld met deze slug bestaat nog, maar de _-referentie wijst naar een field key die niet meer bestaat. ACF valt dan terug op naam-lookup, waardoor het veld meestal blijft werken maar de koppeling niet meer expliciet is.', 'action' => 'Werk de _-referentie bij naar de actuele field key van het veld met deze slug.' ],
         'orphaned_table' => [ 'label' => 'Verweesde database-tabel', 'explanation' => 'Een tabel hoort bij een plugin/feature die niet meer actief is.', 'action' => 'Bevestig dat de tabel niet meer nodig is en drop hem.' ],
         'wpo_schedule_disabled' => [ 'label' => 'WP-Optimize opschoning staat uit', 'explanation' => 'De geplande opschoning van WP-Optimize is uitgeschakeld. Revisies, auto-drafts en verlopen transients blijven zich dan opstapelen in de database.', 'action' => 'Zet in WP-Optimize onder Settings de optie "Enable scheduled clean-up and optimization" aan.' ],
@@ -4824,67 +3079,26 @@ function aspera_get_rule_context(): array {
         'unknown_table' => [ 'label' => 'Onbekende database-tabel', 'explanation' => 'Een tabel is niet herkend uit de Aspera-whitelist; mogelijk onbekende plugin of legacy.', 'action' => 'Onderzoek herkomst en classificeer (governed/orphaned).' ],
         'orphaned_post_type' => [ 'label' => 'Verweesde posts van inactief post-type', 'explanation' => 'Posts in een post-type dat niet meer geregistreerd is.', 'action' => 'Onderzoek herkomst; verwijderen of post-type herregistreren.' ],
         'impreza_leftover_options' => [ 'label' => 'Impreza-restanten in options', 'explanation' => 'Impreza (of het meegeleverde WPBakery) is niet meer geïnstalleerd, maar de options ervan staan nog in de database. Ze worden niet meer gelezen; een deel laadt wel bij elke request mee (autoload).', 'action' => 'Verwijder de options met de fix-button. Vooraf wordt een backup in een eigen option gezet.' ],
+        'impreza_leftover_posts' => [ 'label' => 'Impreza-restanten in posts', 'explanation' => 'Impreza, UpSolution Core of WPBakery is niet meer geïnstalleerd, maar templates, headers, page blocks of andere posts ervan staan nog in de database. Ze zijn in wp-admin niet meer zichtbaar.', 'action' => 'Verwijder de posts met de fix-button. Vooraf wordt een backup in een eigen option gezet. Controleer bij portfolio, testimonials en formulierinzendingen eerst of de inhoud is overgezet.' ],
+        'impreza_leftover_meta' => [ 'label' => 'Impreza-restanten in postmeta', 'explanation' => 'Pagina- en afbeeldingsinstellingen van Impreza of WPBakery staan nog bij de posts, terwijl niets ze nog leest.', 'action' => 'Verwijder de rijen met de fix-button. Vooraf wordt een backup in een eigen option gezet.' ],
+        'impreza_component_installed' => [ 'label' => 'UpSolution Core of WPBakery aanwezig', 'explanation' => 'Deze plugin hoort bij Impreza en wordt op elke site vervangen door een maatwerkthema met ACF/SCF.', 'action' => 'Migreer de site naar een maatwerkthema en verwijder daarna de plugin.' ],
         'orphaned_plugin_options' => [ 'label' => 'Options van inactieve plugin', 'explanation' => 'wp_options-rijen van een plugin die niet meer actief is.', 'action' => 'Beoordeel of options nog nodig (deactivatie tijdelijk?) en verwijder anders.' ],
         'orphaned_plugin_meta' => [ 'label' => 'Postmeta van inactieve plugin', 'explanation' => 'Postmeta-rijen van een plugin die niet meer actief is.', 'action' => 'Beoordeel en verwijder.' ],
         'orphaned_taxonomy' => [ 'label' => 'Verweesde taxonomy', 'explanation' => 'Een taxonomy is niet meer geregistreerd maar terms en relaties bestaan nog.', 'action' => 'Verwijder ongebruikte terms of herregistreer de taxonomy.' ],
         'orphaned_taxonomy_has_dependencies' => [ 'label' => 'Verweesde taxonomy met dependencies', 'explanation' => 'Taxonomy is verdwenen maar er zijn nog posts/term-relations gekoppeld; opruimen vereist eerst dependency-resolutie.', 'action' => 'Identificeer afhankelijke posts; verwijder relaties voor je de taxonomy laat staan.' ],
         'taxonomy_backup_present' => [ 'label' => 'Backup van opgeruimde taxonomy aanwezig', 'explanation' => 'Bij het opruimen van een verweesde taxonomy zijn de verwijderde rijen vastgelegd in een option, zodat de actie terug te draaien is.', 'action' => 'Controleer of er niets ontbreekt en verwijder de backup daarna.' ],
         'orphaned_option' => [ 'label' => 'Verweesde wp_option', 'explanation' => 'Een wp_options-key matcht geen actieve plugin/theme.', 'action' => 'Beoordeel en verwijder indien legacy.' ],
-        'orphaned_location_taxonomy' => [ 'label' => 'ACF location-rule wijst naar inactieve taxonomy', 'explanation' => 'Een field group heeft een location-rule die verwijst naar een taxonomy die niet bestaat.', 'action' => 'Verwijder de location-rule of herregistreer de taxonomy.' ],
-        'orphaned_location_term' => [ 'label' => 'ACF location-rule wijst naar verwijderde term', 'explanation' => 'Location-rule wijst naar een specifieke term die niet meer bestaat.', 'action' => 'Pas de location-rule aan.' ],
-        'empty_location_term' => [ 'label' => 'ACF location-rule wijst naar lege term', 'explanation' => 'Location-rule verwijst naar een term zonder posts.', 'action' => 'Bevestig of dit de bedoeling is; eventueel verwijderen.' ],
         'orphaned_wpforms_scheduled_actions' => [ 'label' => 'WPForms scheduled actions terwijl plugin inactief', 'explanation' => 'In de actionscheduler-tabellen staan WPForms-hooks terwijl WPForms niet (meer) actief is. Deze blijven failen en groeien onbeperkt.', 'action' => 'Gebruik de fix-button om alle WPForms scheduled actions en logs op te ruimen.' ],
 
         // ── Hardcoded content ─────────────────────────────────────────────
-        'hardcoded_label' => [ 'label' => 'Hardcoded button-label in shortcode', 'explanation' => 'Een button heeft een vaste tekst i.p.v. via ACF-veld; niet vertaalbaar of beheerbaar via dashboard.', 'action' => 'Vervang door us_post_custom_field shortcode met ACF-koppeling.' ],
-        'hardcoded_text_no_dynamic_support' => [ 'label' => 'Hardcoded tekst in element zonder ACF-koppeling', 'explanation' => 'De tekst staat vast in de shortcode, maar dit element biedt de parameter niet als dynamic value aan: us-core zet er geen veldkiezer bij, dus een ACF-koppeling is niet te leggen. Vastgelegd als observation zodat de plek zichtbaar blijft.', 'action' => 'Geen actie mogelijk zolang het framework deze parameter niet dynamic maakt. Controleer bij een us-core update of `dynamic_values` op de parameter is toegevoegd; dan alsnog omzetten naar een ACF-koppeling.' ],
-        'hardcoded_image' => [ 'label' => 'Hardcoded afbeelding (us_image)', 'explanation' => 'Image-shortcode heeft vaste image_id in plaats van ACF.', 'action' => 'Vervang door ACF-gekoppelde image, of zet via us_image image="{{acf_field}}".' ],
-        'us_image_wrong_size' => [ 'label' => 'us_image met afwijkende size', 'explanation' => 'Het size-attribuut wijkt af van "full" of ontbreekt. Afgeleide us_*-formaten verwijzen naar theme-registraties die na het opschonen van Additional Image Sizes niet meer bestaan; de afbeelding toont dan afwijkend.', 'action' => 'Zet size="full" op het us_image element.' ],
-        'hardcoded_link' => [ 'label' => 'Hardcoded link in button/element', 'explanation' => 'Link is vaste URL i.p.v. ACF link-veld; niet via dashboard aanpasbaar.', 'action' => 'Vervang door ACF link-veld referentie.' ],
-        'responsive_breakpoint_width_mismatch' => [ 'label' => 'Breakpoint-breedte wijkt af van de theme-instelling', 'explanation' => 'Alle drie de responsive breakpoints van een lijst-element zijn in gebruik en hun breedtes moeten exact de Impreza theme options volgen: slot 1 op laptops screen width, slot 2 op tablets screen width en slot 3 op mobiles screen width. Het kolomaantal speelt geen rol. Een niet-gezet attribuut valt terug op de us-core default (laptops+1 / tablets+1 / mobiles+1), die daarvan afwijkt.', 'action' => 'Zet de breakpoint-breedte in het element gelijk aan de bijbehorende waarde uit Theme Options > Layout, of gebruik de fix-knop die alle drie de slots in één keer goedzet.' ],
-        'hardcoded_bg_image' => [ 'label' => 'Hardcoded achtergrond-afbeelding', 'explanation' => 'Row/section heeft vaste bg_image i.p.v. ACF-koppeling.', 'action' => 'Vervang door ACF-image referentie.' ],
-        'hardcoded_bg_video' => [ 'label' => 'Hardcoded achtergrond-video', 'explanation' => 'Row heeft vaste video-URL i.p.v. ACF.', 'action' => 'Vervang door ACF-veld of verwijder de video.' ],
-        'redundant_row_height' => [ 'label' => 'Vertical Indents vastgezet op de theme-default', 'explanation' => 'De row zet height= hard op dezelfde maat die in Theme Options als standaard geldt. De rij volgt de theme-default daardoor niet meer: wijzigt die later, dan blijft deze rij op de oude maat staan.', 'action' => 'Zet Vertical Indents in de row terug op Default (verwijder het height-attribuut).' ],
-        'wrong_bg_video_disable_width' => [ 'label' => 'Achtergrond-video verborgen op smalle schermen', 'explanation' => 'us_bg_video_disable_width ontbreekt of wijkt af van 1px; Impreza verbergt de video dan onder die breedte (default 600px), waardoor mobiele bezoekers alleen de videostill zien.', 'action' => 'Zet us_bg_video_disable_width="1px" op de row.' ],
-        'hardcoded_button_text' => [ 'label' => 'Hardcoded button-tekst in formulier', 'explanation' => 'Submit-button-tekst is vast i.p.v. via opt_forms option.', 'action' => 'Verplaats naar option page (opt_forms) en refereer dynamisch.' ],
-        'hardcoded_receiver_email' => [ 'label' => 'Hardcoded e-mailadres in formulier', 'explanation' => 'Receiver e-mail is vast in shortcode; niet centraal beheerbaar.', 'action' => 'Verplaats naar opt_forms option page.' ],
-        'hardcoded_success_message' => [ 'label' => 'Hardcoded success-message in formulier', 'explanation' => 'Bevestigingstekst is vast in shortcode.', 'action' => 'Verplaats naar opt_forms option.' ],
-        'hardcoded_hex_color' => [ 'label' => 'Hardcoded hex-kleur', 'explanation' => 'Een vaste kleurcode (#bd0000 etc.) i.p.v. theme-variabele. Niet centraal aanpasbaar.', 'action' => 'Vervang door theme color var (bv. _content_primary).' ],
 
         // ── Forms / reCAPTCHA / Cookies ───────────────────────────────────
-        'missing_recaptcha' => [ 'label' => 'Formulier zonder reCAPTCHA', 'explanation' => 'Het formulier heeft geen reCAPTCHA-veld; spam-risico.', 'action' => 'Voeg een reCAPTCHA-veld toe in de us_cform shortcode.' ],
-        'missing_receiver_email' => [ 'label' => 'Formulier zonder ontvanger-e-mailadres', 'explanation' => 'Geen receiver_email gedefinieerd; submissions gaan nergens heen.', 'action' => 'Voeg receiver_email toe via opt_forms.' ],
-        'missing_email_field' => [ 'label' => 'Formulier zonder e-mail-veld', 'explanation' => 'Geen email-input; de gebruiker kan niet teruggebeld worden.', 'action' => 'Voeg een email-veld toe.' ],
-        'missing_button_text' => [ 'label' => 'Formulier zonder button-tekst', 'explanation' => 'Submit-button heeft geen tekst.', 'action' => 'Voeg button-tekst toe via opt_forms.' ],
-        'missing_email_subject' => [ 'label' => 'Formulier zonder e-mail-onderwerp', 'explanation' => 'Notificatie-mail heeft geen subject.', 'action' => 'Voeg email_subject toe.' ],
-        'missing_email_message' => [ 'label' => 'Formulier zonder e-mail-bericht-template', 'explanation' => 'Geen email_message gedefinieerd.', 'action' => 'Voeg email_message toe.' ],
-        'missing_field_list' => [ 'label' => 'Formulier zonder field_list', 'explanation' => 'field_list ontbreekt; mail-output toont niet welke velden ingevuld zijn.', 'action' => 'Voeg field_list toe in shortcode.' ],
-        'missing_success_message' => [ 'label' => 'Formulier zonder success-message', 'explanation' => 'Geen bevestigingstekst na submit.', 'action' => 'Voeg success_message toe via opt_forms.' ],
-        'cform_inbound_disabled' => [ 'label' => 'us_cform inbound-mailbox uit', 'explanation' => 'Inbound-mail-opslag uit; submissions worden niet bewaard, alleen gemaild.', 'action' => 'us_cform shortcode > zet inbound="true".' ],
-        'wpforms_deprecated' => [ 'label' => 'Deprecated WPForms shortcode', 'explanation' => '[wpforms]-shortcode wordt niet meer gebruikt; vervang door us_cform.', 'action' => 'Migreer naar us_cform met dezelfde velden.' ],
 
         // ── WPBakery / Modules / Widgets ──────────────────────────────────
-        'wpb_module_active' => [ 'label' => 'WPBakery module actief', 'explanation' => 'Een WPBakery Module Manager module is aan; alle modules horen uit op Aspera-sites.', 'action' => 'WPBakery > Role Manager > Module Manager > schakel alle modules uit.' ],
-        'wpb_post_custom_css' => [ 'label' => 'WPBakery Custom CSS op post', 'explanation' => 'Per-post Custom CSS is gedefinieerd; CSS hoort centraal in theme/Custom Code.', 'action' => 'Verplaats CSS naar theme of framework Custom CSS.' ],
-        'wpb_post_custom_js' => [ 'label' => 'WPBakery Custom JS op post', 'explanation' => 'Per-post Custom JS gedefinieerd; JS hoort centraal.', 'action' => 'Verplaats JS naar theme of header/footer template.' ],
-        'wpb_saved_templates' => [ 'label' => 'Opgeslagen WPBakery templates aanwezig', 'explanation' => 'Templates in WPBakery template library; meestal niet meer nodig.', 'action' => 'WPBakery > My Templates > opruimen.' ],
-        'beheerder_post_types_not_disabled' => [ 'label' => 'Beheerder-rol heeft post types niet disabled', 'explanation' => 'Voor WPBakery Role Manager moet de "beheerder"-rol post types op disabled hebben (vc_access_rules_post_types=false).', 'action' => 'WPBakery > Role Manager > Beheerder > Post Types > zet op "None".' ],
-        'default_sidebar_not_empty' => [ 'label' => 'Default sidebar bevat widgets', 'explanation' => 'WordPress default sidebar heeft widgets; widgets horen niet gebruikt te worden.', 'action' => 'Appearance > Widgets > leeg de default sidebar.' ],
-        'extra_widget_area' => [ 'label' => 'Extra widget area gedefinieerd', 'explanation' => 'Een extra (framework) widget area is gedefinieerd; widgets niet toegestaan.', 'action' => 'Verwijder de extra widget area.' ],
-        'active_widget_text' => [ 'label' => 'Actieve text-widget', 'explanation' => 'Tekstwidget in een sidebar.', 'action' => 'Verwijder of migreer inhoud naar opt_widgets.' ],
-        'active_widget_nav_menu' => [ 'label' => 'Actieve nav-menu-widget', 'explanation' => 'Menu-widget in sidebar.', 'action' => 'Verwijder; navigatie hoort in header/footer-template.' ],
-        'active_widget_other' => [ 'label' => 'Andere actieve widget', 'explanation' => 'Niet-text/menu widget actief.', 'action' => 'Verwijder.' ],
-        'widgetised_sidebar_in_template' => [ 'label' => 'Sidebar-shortcode in template', 'explanation' => 'us_sidebar shortcode in een WPBakery-template; widgets horen niet gebruikt.', 'action' => 'Verwijder us_sidebar shortcode.' ],
 
         // ── Theme / Header / Permalinks / Settings ────────────────────────
-        'wrong_active_theme' => [ 'label' => 'Verkeerd actief thema', 'explanation' => 'Actief thema is niet Aspera (Child); alleen Aspera mag actief zijn.', 'action' => 'Appearance > Themes > activeer Aspera Child.' ],
-        'impreza_license_inactive' => [ 'label' => 'Framework licentie niet geactiveerd', 'explanation' => 'Geen enkele activatie-option aanwezig; theme-updates en addons werken niet. Let op: het framework verwijdert de options bij deactivatie, het zet ze niet op 0.', 'action' => 'Framework > Licentie activeren met purchase-code.' ],
-        'impreza_license_dev_activated' => [ 'label' => 'Framework licentie is een dev-licentie', 'explanation' => 'De licentie is als dev-licentie geactiveerd; het framework forceert daarbij maintenance mode. Acceptabel op een ontwikkelomgeving, niet op een live domein.', 'action' => 'Op live: Framework > Licentie opnieuw activeren als reguliere licentie.' ],
-        'unauthorized_installed_theme' => [ 'label' => 'Geïnstalleerd thema niet toegestaan', 'explanation' => 'Een geïnstalleerd thema buiten Aspera-set; ruimt zelden iets op maar voorkomt confusion.', 'action' => 'Appearance > Themes > verwijder.' ],
-        'theme_recaptcha_site_key_missing' => [ 'label' => 'reCAPTCHA site key leeg in theme', 'explanation' => 'Het framework theme heeft geen reCAPTCHA site_key terwijl er formulieren met reCAPTCHA bestaan; formulieren werken niet.', 'action' => 'Framework > Theme Options > reCAPTCHA > vul site_key in.' ],
-        'theme_recaptcha_secret_key_missing' => [ 'label' => 'reCAPTCHA secret key leeg in theme', 'explanation' => 'Het framework theme mist reCAPTCHA secret_key; formulieren werken niet.', 'action' => 'Framework > Theme Options > reCAPTCHA > vul secret_key in.' ],
-        'image_sizes_registered' => [ 'label' => 'Additional image sizes geregistreerd', 'explanation' => 'Theme Options registreert extra afbeeldingsformaten. Elk formaat levert per upload een extra bestand op in de uploads-map; de map groeit onnodig en de formaten worden zelden gebruikt.', 'action' => 'Verwijder alle registraties uit Theme Options > Image Sizes. Voer daarna een aanbevolen image regeneration uit om de deprecated formaten uit de uploads-map op te schonen.' ],
-        'theme_optimize_assets_disabled' => [ 'label' => 'Optimize JS and CSS size uit', 'explanation' => 'Het framework bundelt en verkleint JS en CSS niet; elke pagina laadt losse, ongecomprimeerde assets.', 'action' => 'Framework > Theme Options > Advanced > zet "Optimize JS and CSS size" aan.' ],
+        'unauthorized_installed_theme' => [ 'label' => 'Geïnstalleerd thema niet toegestaan', 'explanation' => 'Alleen het actieve maatwerkthema en een eventuele parent horen geïnstalleerd te zijn. Impreza en child themes daarvan worden altijd gemeld.', 'action' => 'Verwijder ongebruikte themas via Appearance > Themes; vervang Impreza door een maatwerkthema.' ],
+        'theme_mwai_log_present' => [ 'label' => 'AI Engine-log openbaar in themamap', 'explanation' => 'AI Engine houdt in mwai.log bij welke themabestanden gewijzigd zijn. Het bestand is via de thema-URL doorgaans voor iedereen te openen en toont de opbouw van het thema en de wijzigingstijden.', 'action' => 'Verwijder het bestand met de fix-button. AI Engine maakt het opnieuw aan bij een volgende themawijziging via MCP; blokkeer *.log in .htaccess om dat af te vangen.' ],
         'smtp_plugin_inactive' => [ 'label' => 'WP Mail SMTP niet actief', 'explanation' => 'Zonder WP Mail SMTP verstuurt WordPress via de PHP mail-functie van de server, zonder authenticatie en zonder verzendlog.', 'action' => 'Installeer en activeer WP Mail SMTP en configureer een mailer.' ],
         'smtp_announcements_visible' => [ 'label' => 'WP Mail SMTP announcements zichtbaar', 'explanation' => 'De plugin toont aankondigingen en promotieblokken in wp-admin.', 'action' => 'WP Mail SMTP > Settings > General > zet "Hide Announcements" aan.' ],
         'smtp_dashboard_widget_visible' => [ 'label' => 'WP Mail SMTP dashboard widget zichtbaar', 'explanation' => 'De plugin plaatst een eigen widget op het WordPress-dashboard.', 'action' => 'WP Mail SMTP > Settings > General > zet "Hide Dashboard Widget" aan.' ],
@@ -4897,22 +3111,9 @@ function aspera_get_rule_context(): array {
         'smtp_brevo_api_key_missing' => [ 'label' => 'Brevo API-key ontbreekt', 'explanation' => 'De mailer staat op Brevo maar het API-key-veld is leeg; uitgaande mail kan niet verstuurd worden.', 'action' => 'WP Mail SMTP > Settings > Brevo > vul de API-key in.' ],
         'smtp_from_email_not_forced' => [ 'label' => 'From Email niet geforceerd', 'explanation' => 'Zonder Force From Email mogen plugins een eigen afzenderadres meesturen, wat de afleverbaarheid en SPF/DKIM-uitlijning ondermijnt.', 'action' => 'WP Mail SMTP > Settings > Mail > zet "Force From Email" aan.' ],
         'smtp_from_name_not_forced' => [ 'label' => 'From Name niet geforceerd', 'explanation' => 'Zonder Force From Name bepaalt elke plugin zelf de afzendernaam, wat inconsistente afzenders in de inbox oplevert.', 'action' => 'WP Mail SMTP > Settings > Mail > zet "Force From Name" aan.' ],
-        'cpt_slug_missing_suffix' => [ 'label' => 'CPT-slug zonder _cpt suffix', 'explanation' => 'De post type key volgt de conventie {naam}_cpt niet. Typisch gevolg van een CPTUI-import, waarbij ACF de bestaande slug letterlijk overneemt.', 'action' => 'Hernoem de slug naar {naam}_cpt met Better Search Replace; die verwerkt geserialiseerde data correct. Doe eerst een scope-check op post_content.' ],
-        'cpt_can_export_enabled' => [ 'label' => 'CPT exporteerbaar', 'explanation' => 'can_export staat aan, waardoor dit post type meegaat in Tools > Export.', 'action' => 'Zet "Can Export" uit in de ACF post type-instellingen als export niet gewenst is.' ],
-        'theme_gfonts_merge_disabled' => [ 'label' => 'Google Fonts niet samengevoegd', 'explanation' => 'Optimize JS and CSS size staat aan, maar de Google Fonts CSS wordt als apart bestand geladen; dat kost een extra request bovenop de gebundelde stylesheet.', 'action' => 'Framework > Theme Options > Advanced > zet "Merge Google Fonts styles into single CSS file" aan.' ],
-        'theme_additional_settings_enabled' => [ 'label' => 'Additional Settings aan', 'explanation' => 'De Additional Settings metabox voegt per post extra velden toe (tile-kleuren, custom link, images) die buiten de ACF-structuur vallen en tot ongecontroleerde per-post afwijkingen leiden.', 'action' => 'Framework > Theme Options > Advanced > zet "Additional Settings" uit.' ],
-        'theme_sidebar_titlebar_enabled' => [ 'label' => 'Titlebars & Sidebars aan', 'explanation' => 'Het framework voegt titlebar- en sidebar-instellingen toe per post type en per pagina. Aspera-sites bouwen die zones in de header en met page blocks, dus de optie voegt alleen ongebruikte instellingen toe.', 'action' => 'Framework > Theme Options > Advanced > zet "Titlebars & Sidebars" uit, tenzij de site ze bewust gebruikt.' ],
-        'theme_schema_markup_disabled' => [ 'label' => 'Schema.org markup uit', 'explanation' => 'Het framework geeft geen schema.org structured data mee; zoekmachines missen de gestructureerde context van de pagina.', 'action' => 'Framework > Theme Options > Advanced > zet "Schema.org markup" aan.' ],
-        'big_image_threshold_wrong' => [ 'label' => 'Big image threshold afwijkend', 'explanation' => 'WordPress schaalt uploads terug tot deze breedte. De default 2560px levert onnodig zware originelen op.', 'action' => 'Zet big_image_size_threshold op 1600px in Theme Options > More Options.' ],
-        'delete_unused_images_disabled' => [ 'label' => 'Delete unused image thumbnails uit', 'explanation' => 'Bij het verwijderen van een afbeelding blijven de gegenereerde thumbnails achter in de uploads-map.', 'action' => 'Zet "Delete unused image thumbnails" aan in Theme Options > More Options.' ],
-        'wp_image_size_nonzero' => [ 'label' => 'WP image size niet op nul', 'explanation' => 'Een of meer image sizes in Settings > Media staan op een waarde ongelijk nul. WordPress genereert dan per upload een afgeleid bestand per formaat.', 'action' => 'Zet Thumbnail, Medium en Large in Settings > Media alle op 0. Voer daarna een aanbevolen image regeneration uit om de deprecated formaten uit de uploads-map op te schonen.' ],
-        'wp_thumbnail_crop_enabled' => [ 'label' => 'Thumbnail crop aangevinkt', 'explanation' => 'De thumbnail wordt naar exacte afmetingen bijgesneden in plaats van proportioneel geschaald.', 'action' => 'Vink "Crop thumbnail to exact dimensions" uit in Settings > Media.' ],
         'permalink_structure_invalid' => [ 'label' => 'Permalink-structuur niet conform', 'explanation' => 'Permalink-structure is iets anders dan /%postname%/ of /%category%/%postname%/.', 'action' => 'Settings > Permalinks > kies "Post name".' ],
-        'posts_per_page_invalid' => [ 'label' => 'Posts per pagina afwijkend', 'explanation' => 'Settings > Reading > Blog pages show at most ≠ 12.', 'action' => 'Settings > Reading > stel in op 12.' ],
-        'posts_per_rss_invalid' => [ 'label' => 'Syndication feed-aantal afwijkend', 'explanation' => 'Syndication feeds show ≠ 12.', 'action' => 'Settings > Reading > stel in op 12.' ],
         'homepage_on_latest_posts' => [ 'label' => 'Homepage staat op latest posts', 'explanation' => 'Voorpagina toont laatste posts in plaats van static page.', 'action' => 'Settings > Reading > kies "A static page".' ],
         'homepage_missing' => [ 'label' => 'Static homepage ontbreekt of unpublished', 'explanation' => 'Voorpagina is op static page gezet maar de pagina bestaat niet of is niet gepubliceerd.', 'action' => 'Settings > Reading > selecteer een gepubliceerde page als front page.' ],
-        'homepage_unexpected_title' => [ 'label' => 'Homepage-pagina-titel ongebruikelijk', 'explanation' => 'Static homepage heet niet "Home" of "Homepage".', 'action' => 'Hernoem of bevestig dat afwijkende titel bewust is.' ],
         'date_format_invalid' => [ 'label' => 'Datum-format afwijkend', 'explanation' => 'Settings > General > Date Format ≠ "j F Y".', 'action' => 'Settings > General > Custom > j F Y.' ],
         'timezone_invalid' => [ 'label' => 'Tijdzone afwijkend', 'explanation' => 'Site-tijdzone ≠ Europe/Amsterdam.', 'action' => 'Settings > General > Timezone > Amsterdam.' ],
         'site_language_invalid' => [ 'label' => 'Site-taal afwijkend', 'explanation' => 'get_locale() niet in [nl_NL, en_US, en_GB].', 'action' => 'Settings > General > Site Language > Nederlands of English.' ],
@@ -4927,37 +3128,18 @@ function aspera_get_rule_context(): array {
         'missing_favicon' => [ 'label' => 'Favicon ontbreekt', 'explanation' => 'Site Icon is niet ingesteld.', 'action' => 'Settings > General > Site Icon > upload.' ],
 
         // ── Header / Breakpoints ──────────────────────────────────────────
-        'breakpoint_mobile_group_mismatch' => [ 'label' => 'Mobile-groep breakpoints onjuist', 'explanation' => 'Theme- en grid-mobile breakpoints kloppen niet met elkaar.', 'action' => 'Framework > Theme Options > breakpoints harmoniseren.' ],
-        'breakpoint_order_invalid' => [ 'label' => 'Breakpoints in verkeerde volgorde', 'explanation' => 'Mobile > tablet > laptop volgorde klopt niet.', 'action' => 'Pas breakpoint-waarden aan.' ],
-        'breakpoint_exceeds_content_width' => [ 'label' => 'Breakpoint groter dan content-width', 'explanation' => 'Een breakpoint is groter dan de site-content-width; layout-bug.', 'action' => 'Verlaag breakpoint of verhoog content-width.' ],
-        'laptops_breakpoint_mismatch' => [ 'label' => 'Laptops-breakpoint inconsistent', 'explanation' => 'Laptops-breakpoint matcht niet de theme-conventie.', 'action' => 'Theme Options > stel laptops_breakpoint in op 1400px.' ],
-        'orientation_vertical_forbidden' => [ 'label' => 'Header in vertical orientation', 'explanation' => 'Header staat op vertical; alleen horizontal toegestaan.', 'action' => 'Header builder > orientation > Horizontal.' ],
 
         // ── Naming ────────────────────────────────────────────────────────
-        'wrong_template_prefix' => [ 'label' => 'us_content_template naam zonder juiste prefix', 'explanation' => 'Template heet niet "Page - X", "CPT - X" of "TAX - X".', 'action' => 'Hernoem template volgens conventie.' ],
-        'wrong_block_prefix' => [ 'label' => 'us_page_block naam zonder juiste prefix', 'explanation' => 'Page-block volgt niet "Block - X" conventie.', 'action' => 'Hernoem het page-block.' ],
-        'deprecated_page_block_term' => [ 'label' => 'Deprecated page_block-term', 'explanation' => 'Een term gebruikt verouderde naamgeving.', 'action' => 'Hernoem term.' ],
 
         // ── Options config ────────────────────────────────────────────────
-        'wrong_option_slug' => [ 'label' => 'ACF option page slug ongebruikelijk', 'explanation' => 'Slug volgt niet de opt_-conventie.', 'action' => 'Pas option page slug aan.' ],
-        'wrong_option_position' => [ 'label' => 'ACF option page positie afwijkend', 'explanation' => 'Menu-positie van option page is ongebruikelijk.', 'action' => 'Pas position-attribuut aan.' ],
-        'wrong_option_icon' => [ 'label' => 'ACF option page icon afwijkend', 'explanation' => 'Dashicon ongebruikelijk voor de inhoud.', 'action' => 'Kies passende dashicon.' ],
 
         // ── Colors ────────────────────────────────────────────────────────
-        'deprecated_hex_var' => [ 'label' => 'Deprecated hex-kleurvar', 'explanation' => 'Een verouderde hex-variabele in shortcode (bv. oude Aspera-rood).', 'action' => 'Vervang door huidige theme color var.' ],
-        'deprecated_custom_var' => [ 'label' => 'Deprecated custom-kleurvar', 'explanation' => 'Verouderde custom kleur-naam.', 'action' => 'Migreer naar huidige naming.' ],
-        'deprecated_theme_var' => [ 'label' => 'Deprecated theme-kleurvar', 'explanation' => 'Theme color var is verouderd.', 'action' => 'Vervang door huidige.' ],
-        'unknown_theme_var' => [ 'label' => 'Onbekende theme-kleurvar', 'explanation' => 'Verwijst naar theme color var die niet meer bestaat.', 'action' => 'Pas naar bestaande var aan.' ],
-        'rgba_color' => [ 'label' => 'Rgba-kleur', 'explanation' => 'rgba(...) gebruikt; werkt maar minder consistent dan theme var met opacity.', 'action' => 'Optioneel: vervang door theme var.' ],
 
         // ── Plugins ───────────────────────────────────────────────────────
         'extra_plugin' => [ 'label' => 'Extra plugin actief', 'explanation' => 'Plugin niet in Aspera-whitelist; bewust of legacy?', 'action' => 'Beoordeel of plugin nodig is, anders deactiveren/verwijderen.' ],
         'maintenance_mode_active' => [ 'label' => 'Maintenance mode staat aan', 'explanation' => 'Let op: maintenance mode staat nog aan. De site is niet publiek bereikbaar.', 'action' => 'Deactiveer Slim Maintenance Mode zodra de werkzaamheden klaar zijn.' ],
 
         // ── CPT ───────────────────────────────────────────────────────────
-        'missing_rest' => [ 'label' => 'CPT zonder REST-API support', 'explanation' => 'show_in_rest=false; CPT niet via REST/Gutenberg/MCP toegankelijk.', 'action' => 'CPT-registratie > zet show_in_rest op true.' ],
-        'default_icon' => [ 'label' => 'CPT met default dashicon', 'explanation' => 'Geen specifieke dashicon gekozen; default pin gebruikt.', 'action' => 'Kies passende dashicon.' ],
-        'duplicate_icon' => [ 'label' => 'CPT-dashicon dupliceert andere CPT', 'explanation' => 'Twee CPTs delen dezelfde dashicon; verwarrend in admin-menu.', 'action' => 'Kies unieke dashicon per CPT.' ],
         'empty_labels' => [ 'label' => 'CPT zonder labels', 'explanation' => 'Labels-array is leeg of incomplete.', 'action' => 'Vul labels (singular_name, menu_name, etc.).' ],
         'unexpected_supports' => [ 'label' => 'CPT met ongebruikelijke supports-array', 'explanation' => 'Supports bevat onverwachte features.', 'action' => 'Beoordeel en pas supports aan.' ],
         'missing_title_support' => [ 'label' => 'CPT zonder title-support', 'explanation' => 'CPT heeft geen "title" in supports; admin-edit broken.', 'action' => 'Voeg "title" toe.' ],
@@ -4966,73 +3148,20 @@ function aspera_get_rule_context(): array {
 
         // ── Nav ──────────────────────────────────────────────────────────
         'unused_nav_menu' => [ 'label' => 'Ongebruikt navigatiemenu', 'explanation' => 'Menu bestaat maar is nergens aan een location toegewezen.', 'action' => 'Verwijder of wijs toe aan location.' ],
-        'broken_menu_reference' => [ 'label' => 'Menu-item verwijst naar niet-bestaande post', 'explanation' => 'Menu-item linkt naar post die niet meer bestaat.', 'action' => 'Pas menu-item aan of verwijder.' ],
-        'invalid_menu_name' => [ 'label' => 'Menu-naam volgt niet conventie', 'explanation' => 'Naam van het menu is niet "Header - X" of vergelijkbaar.', 'action' => 'Hernoem het menu.' ],
-        'mismatched_menu_placement' => [ 'label' => 'Menu in afwijkende plaatsing', 'explanation' => 'Menu hangt op een ander theme-location dan z\'n naam suggereert.', 'action' => 'Verschuif menu naar correcte location.' ],
         'external_link_no_target_blank' => [ 'label' => 'Externe link zonder target=_blank', 'explanation' => 'Custom link in menu wijst naar externe URL maar opent in zelfde tab.', 'action' => 'Menu-item > zet "Open in new tab" aan.' ],
-        'page_not_in_menu' => [ 'label' => 'Pagina niet in enig menu', 'explanation' => 'Een gepubliceerde page is in geen enkel menu opgenomen.', 'action' => 'Beoordeel of bewust (landingspagina) of toevoegen.' ],
-        'custom_menu_label' => [ 'label' => 'Custom label in menu-item', 'explanation' => 'Menu-item heeft override-label dat afwijkt van post-titel.', 'action' => 'Bevestig of bewust; eventueel post-titel aanpassen.' ],
 
         // ── CSS ───────────────────────────────────────────────────────────
-        'unused_css_class' => [ 'label' => 'Ongebruikte CSS-class', 'explanation' => 'Class in custom CSS wordt nergens in templates/posts gebruikt.', 'action' => 'Verwijder of beoordeel.' ],
-        'wrong_css_prefix' => [ 'label' => 'CSS-class zonder ag_-prefix', 'explanation' => 'Custom class volgt niet ag_-conventie.', 'action' => 'Hernoem class met ag_-prefix.' ],
-        'css_forbidden' => [ 'label' => 'CSS-attribuut in shortcode', 'explanation' => 'Shortcode heeft inline css= attribuut; CSS hoort centraal.', 'action' => 'Verplaats naar CSS-bestand.' ],
-        'design_css_forbidden' => [ 'label' => 'Design-tab CSS overrides op grid-element', 'explanation' => 'Element heeft inline CSS via Design-tab (kleur/typo/spacing/border/positie/shadow/transform); buiten het framework-stijlsysteem. Aspect-ratio en animation-* zijn uitgesloten.', 'action' => 'Verwijder Design-tab overrides en gebruik centrale stijlen of theme-classes.' ],
-        'empty_style_attr' => [ 'label' => 'Lege style-attribuut', 'explanation' => 'Shortcode heeft style="" leeg.', 'action' => 'Verwijder lege attribuut.' ],
 
         // ── WPBakery shortcode-conventies ─────────────────────────────────
-        'missing_color_link' => [ 'label' => 'Shortcode zonder color_link', 'explanation' => 'Element mist verplichte color_link parameter voor link-state.', 'action' => 'Voeg color_link toe.' ],
-        'missing_hide_empty' => [ 'label' => 'Veld zonder hide_empty', 'explanation' => 'us_post_custom_field zonder hide_empty="true"; toont placeholder bij leeg.', 'action' => 'Voeg hide_empty="true" toe.' ],
-        'missing_hide_with_empty_link' => [ 'label' => 'Element zonder hide_with_empty_link', 'explanation' => 'Element verbergt zich niet bij leeg ACF link-veld.', 'action' => 'Voeg attribuut toe.' ],
-        'missing_acf_link' => [ 'label' => 'Element zonder acf_link', 'explanation' => 'Verplichte acf_link parameter ontbreekt.', 'action' => 'Voeg acf_link toe.' ],
-        'wrong_link_field_prefix' => [ 'label' => 'Link-veld zonder juiste prefix', 'explanation' => 'Link-veldnaam volgt niet de conventie.', 'action' => 'Hernoem link-veld.' ],
-        'missing_el_class' => [ 'label' => 'Shortcode zonder el_class', 'explanation' => 'Geen el_class voor styling/scoping.', 'action' => 'Voeg el_class toe.' ],
-        'missing_remove_rows' => [ 'label' => 'Shortcode zonder remove_rows', 'explanation' => 'Element mist remove_rows attribuut voor lege rij-handling.', 'action' => 'Voeg remove_rows toe.' ],
-        'parent_row_with_siblings' => [ 'label' => 'Parent row met siblings', 'explanation' => 'Een vc_row met remove_rows heeft siblings; structuur klopt niet.', 'action' => 'Restructureer parent/child.' ],
-        'empty_btn_style' => [ 'label' => 'Button zonder stijl', 'explanation' => 'us_btn zonder style-attribuut.', 'action' => 'Voeg style-keuze toe.' ],
-        'empty_button_style' => [ 'label' => 'Form-button zonder stijl', 'explanation' => 'Submit-button zonder stijl.', 'action' => 'Definieer stijl in opt_forms.' ],
-        'scroll_effect_forbidden' => [ 'label' => 'Scroll-effect attribuut gebruikt', 'explanation' => 'Element heeft scroll_effect; voor performance UIT.', 'action' => 'Verwijder scroll_effect attribuut.' ],
-        'vc_video_wrong_attribute' => [ 'label' => 'vc_video met verkeerd attribuut', 'explanation' => 'Video gebruikt afgeschafte attribuut-naam.', 'action' => 'Pas naar huidige naming.' ],
-        'missing_columns_reverse' => [ 'label' => 'Row mist columns_reverse', 'explanation' => 'Beeldkolom staat vóór de tekstkolom; zonder columns_reverse komt de afbeelding op mobiel boven de tekst.', 'action' => 'Voeg columns_reverse toe.' ],
-        'columns_reverse_single_column' => [ 'label' => 'columns_reverse op enkele kolom', 'explanation' => 'De inner rij heeft maar één kolom; er is niets om van volgorde te wisselen, dus het attribuut doet niets.', 'action' => 'Verwijder attribuut.' ],
-        'unexpected_columns_reverse' => [ 'label' => 'Onverwachte columns_reverse', 'explanation' => 'columns_reverse op een row zonder gescheiden beeld- en tekstkolom; heeft geen effect op de beeld/tekst-stapeling.', 'action' => 'Verwijder attribuut.' ],
-        'animate_detected' => [ 'label' => 'Animate-attribuut gedetecteerd', 'explanation' => 'Element heeft animate-eigenschap; meestal performance-impact.', 'action' => 'Beoordeel of nodig; eventueel verwijderen.' ],
-        'responsive_hide_detected' => [ 'label' => 'Responsive-hide attribuut', 'explanation' => 'Element heeft responsive_hide_at_*; layout-keuze om expliciet te zijn.', 'action' => 'Bevestigen of bewust.' ],
-        'unknown_acf_field' => [ 'label' => 'Verwijzing naar niet-bestaand ACF-veld', 'explanation' => 'Een element roept een ACF-veld op dat niet meer bestaat; het element blijft leeg en een conditie op dat veld vuurt nooit.', 'action' => 'Corrigeer de veldnaam of verwijder de verwijzing.' ],
         'unused_acf_field' => [ 'label' => 'Leeg ACF-veld (aannemelijk deprecated)', 'explanation' => 'Het veld is leeg op de enige pagina waarvoor deze field group geldt. Er is geen tweede post die de waarde alsnog vult, dus het veld wordt nergens gebruikt en houdt onnodig ruimte bezet in de editor.', 'action' => 'Controleer of het veld nog nodig is; zo niet, verwijder het uit de field group en haal daarna de eventuele verwijzing uit het template.' ],
-        'duplicate_acf_fields' => [ 'label' => 'Duplicate ACF-veldwaarden', 'explanation' => 'Dezelfde ACF-veldnaam wordt binnen deze post meerdere keren opgeroepen; vaak het gevolg van het dupliceren van een element.', 'action' => 'Controleer of de herhaling bedoeld is; zo niet, koppel de kopie aan een eigen veld.' ],
 
         // ── Grid (us_header / us_grid_layout) ─────────────────────────────
-        'image_lazy_loading_enabled' => [ 'label' => 'Header-image met lazy-loading', 'explanation' => 'Hero/header-image heeft lazy=true; eerste paint vertraagd.', 'action' => 'Zet lazy=false op header-image.' ],
-        'image_missing_homepage_link' => [ 'label' => 'Header-image zonder homepage-link', 'explanation' => 'Logo-image klikt niet naar home.', 'action' => 'Voeg homepage-link toe.' ],
-        'image_has_ratio' => [ 'label' => 'Header-image met ratio-attribuut', 'explanation' => 'Image-ratio is gezet; overschrijft natural ratio.', 'action' => 'Verwijder ratio.' ],
-        'image_has_style' => [ 'label' => 'Header-image met style-attribuut', 'explanation' => 'Image heeft inline style.', 'action' => 'Verwijder.' ],
-        'image_wrong_size' => [ 'label' => 'Image met afwijkende size', 'explanation' => 'Het size-attribuut van een image-element in een header of post layout wijkt af van "full", ontbreekt of is leeg. Afgeleide us_*-formaten verwijzen naar theme-registraties die na het opschonen van Additional Image Sizes niet meer bestaan; de afbeelding toont dan afwijkend.', 'action' => 'Zet size op "full" in de header- of grid-builder.' ],
-        'hardcoded_element_text' => [ 'label' => 'Hardcoded tekst in header- of grid-element', 'explanation' => 'Een text-element in een header of post layout heeft vaste tekst in plaats van een ACF-veldverwijzing. De inhoud is dan niet vanuit het dashboard aan te passen; bij een header geldt dat site-breed, zoals bij een telefoonnummer of emailadres.', 'action' => 'Vervang de vaste tekst door een ACF-veldverwijzing, bijvoorbeeld {{opt_contact_1}} uit een option page-veld, en zet de waarde in dat veld.' ],
-        'hardcoded_border_radius' => [ 'label' => 'Post layout met hardcoded border-radius', 'explanation' => 'De grid layout zet een vaste border-radius in plaats van de site-variabele; de afronding loopt uit de pas zodra de thema-waarde wijzigt.', 'action' => 'Zet border_radius op var(--site-border-radius), of op 0 wanneer de layout bewust geen afronding heeft.' ],
 
         // ── Header config ─────────────────────────────────────────────────
-        'custom_breakpoint_invalid_order' => [ 'label' => 'Custom breakpoint volgorde ongeldig', 'explanation' => 'Header custom-breakpoint logischerwijs niet in volgorde.', 'action' => 'Header builder > breakpoints > pas volgorde aan.' ],
-        'custom_breakpoint_exceeds_content_width' => [ 'label' => 'Custom breakpoint groter dan content-width', 'explanation' => 'Custom breakpoint > site-content-width.', 'action' => 'Verlaag breakpoint.' ],
-        'custom_breakpoint_active' => [ 'label' => 'Custom breakpoint actief', 'explanation' => 'Header gebruikt custom breakpoint i.p.v. defaults.', 'action' => 'Bevestigen of bewust.' ],
-        'menu_mobile_always' => [ 'label' => 'Mobile menu altijd zichtbaar', 'explanation' => 'menu-element toont mobile-versie op alle breakpoints.', 'action' => 'Bevestigen.' ],
-        'menu_mobile_exceeds_content_width' => [ 'label' => 'Mobile menu boven content-width', 'explanation' => 'De mobile-menu trigger ligt boven de site-breedte; tot en met site_content_width is toegestaan.', 'action' => 'Verlaag mobile_width naar maximaal de site-breedte.' ],
-        'menu_mobile_behavior_not_label_and_arrow' => [ 'label' => 'Mobile menu-behavior afwijkend', 'explanation' => 'Behavior is niet "label and arrow".', 'action' => 'Header builder > Mobile menu > behavior > Label and arrow.' ],
-        'menu_mobile_icon_size_too_large' => [ 'label' => 'Mobile-menu-icon te groot', 'explanation' => 'Icon-size te groot voor het ontwerp.', 'action' => 'Verklein icon-size.' ],
-        'menu_mobile_icon_size_inconsistent' => [ 'label' => 'Mobile-menu-icon-sizes inconsistent', 'explanation' => 'Icon-sizes verschillen tussen breakpoints.', 'action' => 'Synchroniseer.' ],
-        'menu_align_edges_enabled' => [ 'label' => 'Menu-uitlijning op randen actief', 'explanation' => 'Het menu-element heeft align_edges aan en wordt tegen de header-rand uitgelijnd.', 'action' => 'Bevestigen of bewust.' ],
-        'centering_missing' => [ 'label' => 'Element-centrering ontbreekt', 'explanation' => 'Verwacht centrering-instelling ontbreekt.', 'action' => 'Voeg toe in header builder.' ],
-        'centering_unexpected' => [ 'label' => 'Element-centrering onverwacht', 'explanation' => 'Centrering staat aan op element waar het niet hoort.', 'action' => 'Verwijder.' ],
-        'header_element_unused' => [ 'label' => 'Ongebruikt header-element', 'explanation' => 'Element bestaat maar wordt op geen breakpoint getoond.', 'action' => 'Verwijder.' ],
-        'scroll_breakpoint_inconsistent' => [ 'label' => 'Scroll-breakpoint inconsistent', 'explanation' => 'Scroll-breakpoint waarden inconsistent over header.', 'action' => 'Synchroniseer.' ],
 
         // ── Forms (overig) ────────────────────────────────────────────────
-        'wrong_email_field_type' => [ 'label' => 'Email-veld verkeerd type', 'explanation' => 'Veld heeft type "text" i.p.v. "email".', 'action' => 'Pas veld-type aan.' ],
-        'empty_option_field' => [ 'label' => 'Lege opt_-option-field', 'explanation' => 'Een opt_forms-veld is leeg.', 'action' => 'Vul option page in.' ],
 
         // ── Misc ─────────────────────────────────────────────────────────
-        'wrong_option_syntax' => [ 'label' => 'Verkeerde opt_-syntax in shortcode', 'explanation' => 'opt_-veld wordt niet correct gerefereerd.', 'action' => 'Pas opt_field-syntax aan.' ],
-        'breakpoint_convention_deviation' => [ 'label' => 'Breakpoint wijkt van conventie af', 'explanation' => 'Niet-standaard breakpoint-waarde.', 'action' => 'Bevestigen of harmoniseren.' ],
     ];
     // Beveiliging: uitleg komt uit de centrale regeldefinitie.
     foreach ( aspera_security_rules() as $sec_rule => $sec_def ) {
@@ -5051,31 +3180,16 @@ function aspera_dashboard_widget_render(): void {
     $cats = is_string( $snapshot ) ? json_decode( $snapshot, true ) : [];
 
     $cat_labels = [
-        'wpb'              => 'Structuur',
-        'grid'             => 'Grid- & header-elementen',
-        'colors'           => 'Kleuren',
-        'acf_slugs'        => 'ACF Slugs',
-        'acf_locations'    => 'ACF Locatieregels',
-        'forms'            => 'Formulieren',
         'plugins'          => 'Plugins',
         'cpt'              => 'Custom Post Types',
         'db_tables'        => 'Database Tabellen',
-        'css'              => 'Ongebruikte CSS',
         'nav'              => 'Navigatiemenu\'s',
-        'wpb_modules'      => 'Structuur — modules',
-        'theme_breakpoints'=> 'Responsive breakpoints',
-        'widgets'          => 'Widgets',
-        'wpb_templates'    => 'Structuur — opgeslagen templates',
         'taxonomy'         => 'Taxonomieën',
-        'header_config'    => 'Header-configuratie',
         'acf_fields'       => 'ACF Field Groups',
         'meta_orphaned'    => 'Orphaned ACF Meta',
         'options_orphaned' => 'Verweesde Options',
-        'options_config'   => 'Option pages — configuratie',
-        'naming'           => 'Naamgevingsconventies',
-        'theme_check'      => 'Framework configuratie',
+        'theme_check'      => 'Thema\'s',
         'wp_settings'      => 'WP Core configuratie',
-        'media'            => 'Media-instellingen',
         'cache'            => 'Cache',
         'smtp'             => 'SMTP',
         'security'         => 'Beveiliging',
@@ -5139,10 +3253,6 @@ function aspera_dashboard_widget_render(): void {
         #aspera-audit-page.is-searching .aspera-viol-row.aspera-no-search-match { display: none !important; }
         #aspera-audit-page.is-searching .aspera-cat-details.aspera-cat-search-empty { display: none; }
         #aspera-audit-page #aspera-search-input { width:240px; padding:4px 8px; font-size:13px; border:1px solid #c3c4c7; border-radius:3px; }
-        #aspera-audit-page #aspera-fixall-btn { font-size:12px; cursor:pointer; background:#00a32a; color:#fff; border:none; border-radius:3px; padding:4px 12px; font-weight:600; }
-        #aspera-audit-page #aspera-fixall-btn:disabled { background:#dcdcde; color:#50575e; cursor:default; }
-        #aspera-audit-page #aspera-fixall-btn:not(:disabled):hover { background:#00831f; }
-        #aspera-audit-page #aspera-fixall-status { font-size:12px; color:#50575e; margin-left:6px; }
         #aspera-audit-page .aspera-row-tools { display:flex; gap:4px; align-items:center; flex-shrink:0; margin-left:auto; }
         #aspera-audit-page .aspera-row-tool { font-size:11px; cursor:pointer; background:#f0f0f0; color:#50575e; border:1px solid #c3c4c7; border-radius:3px; padding:2px 7px; line-height:1.4; }
         #aspera-audit-page a.aspera-row-tool { text-decoration:none; display:inline-block; }
@@ -5197,7 +3307,6 @@ function aspera_dashboard_widget_render(): void {
             #aspera-audit-sticky-bar,
             .aspera-toggle-all-bar,
             .aspera-fix-btn,
-            #aspera-fixall-status,
             #aspera-refresh-status { display:none !important; }
         }
         #aspera-audit-page .aspera-tab-content[hidden] { display:none !important; }
@@ -5297,31 +3406,12 @@ function aspera_dashboard_widget_render(): void {
         }
     }
 
-    // Tel hoeveel violations bulk-fixable zijn (alleen niet-destructieve actions)
-    $bulk_fixable_count = 0;
-    $bulk_safe_actions  = [ 'add_attribute', 'remove_attribute', 'replace_value' ];
-    foreach ( $cats as $_c ) {
-        if ( ! empty( $_c['disabled'] ) ) continue;
-        foreach ( $_c['violations'] ?? [] as $_v ) {
-            $eid = $_v['exception_id'] ?? '';
-            if ( $eid && isset( $exc_index[ $eid ] ) ) continue;
-            $f = $_v['proposed_fix'] ?? null;
-            if ( is_array( $f ) && ( $f['fixable'] ?? false ) && in_array( $f['action'] ?? '', $bulk_safe_actions, true ) ) {
-                $bulk_fixable_count++;
-            }
-        }
-    }
-
     // ── Top toolbar: datum + Search + Fix-all + Vernieuwen ─────────────────────
     echo '<div id="aspera-audit-toolbar">';
     echo '<small style="color:#72777c;">Laatste audit: ' . $date_fmt . '</small>';
     echo '<span style="display:flex;align-items:center;gap:8px;">';
     echo '<input type="search" id="aspera-search-input" placeholder="Zoek in meldingen..." />';
     echo '<button type="button" id="aspera-group-toggle" title="Groepeer alle meldingen per pagina i.p.v. per categorie">Groepeer per pagina</button>';
-    if ( $bulk_fixable_count > 0 ) {
-        echo '<button id="aspera-fixall-btn" data-nonce="' . esc_attr( $nonce ) . '" data-count="' . (int) $bulk_fixable_count . '" title="Voert alleen veilige shortcode-fixes uit (geen verwijderingen).">&#x2713;&nbsp;Fix alle ' . (int) $bulk_fixable_count . ' fixable</button>';
-        echo '<span id="aspera-fixall-status"></span>';
-    }
     echo '<button class="button button-secondary" id="aspera-refresh-btn" data-nonce="' . esc_attr( $nonce ) . '">&#x21BA;&ensp;Vernieuwen</button>';
     if ( $ignored_total > 0 ) {
         echo '<button class="button button-secondary aspera-reset-exc-btn" data-nonce="' . esc_attr( $nonce ) . '" title="Toon alle ' . (int) $ignored_total . ' genegeerde meldingen weer">Toon genegeerd (' . (int) $ignored_total . ')</button>';
@@ -5611,9 +3701,7 @@ function aspera_dashboard_widget_render(): void {
                         if ( $has_fix ) {
                             $fa = $fix['action'] ?? '';
                             echo '<span class="aspera-viol-fix-preview"><strong>Fix-preview:</strong> ';
-                            if ( $fa === 'delete_field_group' ) {
-                                echo 'field group naar prullenbak';
-                            } elseif ( $fa === 'delete_orphaned_meta' ) {
+                            if ( $fa === 'delete_orphaned_meta' ) {
                                 echo 'meta key <code>' . esc_html( $fix['meta_key'] ?? '' ) . '</code> verwijderen (' . (int) ( $fix['rows'] ?? 0 ) . ' rijen)';
                             } elseif ( $fa === 'delete_wpforms_scheduled_actions' ) {
                                 echo (int) ( $fix['count'] ?? 0 ) . ' WPForms scheduled action(s) verwijderen';
@@ -5621,8 +3709,6 @@ function aspera_dashboard_widget_render(): void {
                                 echo 'tabel <code>' . esc_html( $fix['table'] ?? '' ) . '</code> droppen (DROP TABLE)';
                             } elseif ( $fa === 'enable_page_link_allow_null' ) {
                                 echo 'allow null inschakelen op page-link <code>' . esc_html( $fix['label'] ?? $fix['field_key'] ?? '' ) . '</code>';
-                            } elseif ( $fa === 'disable_wpb_modules' ) {
-                                echo 'alle WPBakery Module Manager modules uitschakelen';
                             } elseif ( $fa === 'delete_orphaned_taxonomy' ) {
                                 echo 'taxonomy <code>' . esc_html( $fix['taxonomy_slug'] ?? '' ) . '</code> opruimen';
                                 if ( ! empty( $fix['keep_posts'] ) ) {
@@ -5639,17 +3725,16 @@ function aspera_dashboard_widget_render(): void {
                                 echo (int) ( $fix['count'] ?? 0 ) . ' option(s) met prefix <code>' . esc_html( $fix['prefix'] ?? '' ) . '</code> verwijderen';
                             } elseif ( $fa === 'delete_impreza_leftover_options' ) {
                                 echo (int) ( $fix['count'] ?? 0 ) . ' restant-option(s) van ' . esc_html( $fix['label'] ?? '' ) . ' verwijderen (met backup)';
+                            } elseif ( $fa === 'delete_impreza_leftover_posts' ) {
+                                echo (int) ( $fix['count'] ?? 0 ) . ' restant-post(s) van type <code>' . esc_html( $fix['post_type'] ?? '' ) . '</code> verwijderen (met backup)';
+                            } elseif ( $fa === 'delete_impreza_leftover_meta' ) {
+                                echo (int) ( $fix['count'] ?? 0 ) . ' restant-postmeta-rij(en) van ' . esc_html( $fix['label'] ?? '' ) . ' verwijderen (met backup)';
+                            } elseif ( $fa === 'delete_theme_mwai_log' ) {
+                                echo '<code>mwai.log</code> uit de themamap verwijderen';
                             } elseif ( $fa === 'delete_orphaned_plugin_meta' ) {
                                 echo (int) ( $fix['count'] ?? 0 ) . ' postmeta-rij(en) met prefix <code>' . esc_html( $fix['prefix'] ?? '' ) . '</code> verwijderen';
-                            } elseif ( $fa === 'set_theme_option' ) {
-                                echo 'theme option <code>' . esc_html( $fix['theme_option'] ?? '' ) . '</code> op <code>' . esc_html( (string) ( $fix['after'] ?? '' ) ) . '</code> zetten';
                             } elseif ( $fa === 'delete_cptui_data' ) {
                                 echo 'option <code>cptui_post_types</code> verwijderen';
-                            } elseif ( $fa === 'set_responsive_breakpoints' ) {
-                                // Eigen tak: de generieke before/after-preview kapt op 80 tekens
-                                // af en toont bij een lange lijst-shortcode alleen het begin,
-                                // waar de breakpoint-attributen niet in staan.
-                                echo esc_html( $fix['description'] ?? 'de drie breakpoints op de Aspera-standaard zetten' );
                             } else {
                                 $before_short = esc_html( mb_strimwidth( $fix['before'] ?? '', 0, 80, '...' ) );
                                 $after_short  = esc_html( mb_strimwidth( $fix['after'] ?? '', 0, 80, '...' ) );
@@ -6135,18 +4220,16 @@ function aspera_dashboard_widget_script(): void {
                 });
                 if (!fixes.length) return;
 
-                var delFG = 0, delMeta = 0, delOpt = 0, scFix = 0;
+                var delMeta = 0, delOpt = 0, other = 0;
                 fixes.forEach(function (f) {
-                    if (f.fix.action === 'delete_field_group') delFG++;
-                    else if (f.fix.action === 'delete_orphaned_meta') delMeta++;
+                    if (f.fix.action === 'delete_orphaned_meta') delMeta++;
                     else if (f.fix.action === 'delete_orphaned_option') delOpt++;
-                    else scFix++;
+                    else other++;
                 });
                 var parts = [];
-                if (scFix > 0) parts.push(scFix + ' shortcode-fix' + (scFix > 1 ? 'es' : ''));
+                if (other > 0) parts.push(other + ' overige fix' + (other > 1 ? 'es' : '') + ' (kan verwijderen)');
                 if (delMeta > 0) parts.push(delMeta + ' meta-verwijdering' + (delMeta > 1 ? 'en' : ''));
                 if (delOpt > 0) parts.push(delOpt + ' options-verwijdering' + (delOpt > 1 ? 'en' : ''));
-                if (delFG > 0) parts.push(delFG + ' field group-verwijdering' + (delFG > 1 ? 'en' : ''));
                 if (!confirm(fixes.length + ' fixes toepassen?\n\n' + parts.join(' + '))) return;
 
                 btn.disabled    = true;
@@ -6169,7 +4252,6 @@ function aspera_dashboard_widget_script(): void {
                     if (f.fix.meta_key) body += '&meta_key=' + encodeURIComponent(f.fix.meta_key);
                     if (f.fix.option_prefix) body += '&option_prefix=' + encodeURIComponent(f.fix.option_prefix);
                     if (f.fix.option_name) body += '&option_name=' + encodeURIComponent(f.fix.option_name);
-                    if (f.fix.theme_option) body += '&theme_option=' + encodeURIComponent(f.fix.theme_option);
                     if (f.fix.taxonomy_slug) body += '&taxonomy_slug=' + encodeURIComponent(f.fix.taxonomy_slug);
                     if (f.fix.before) body += '&before=' + encodeURIComponent(f.fix.before);
                     if (f.fix.after !== undefined) body += '&after=' + encodeURIComponent(f.fix.after);
@@ -6296,9 +4378,7 @@ function aspera_dashboard_widget_script(): void {
                 var fix    = JSON.parse(btn.dataset.fix);
                 var postId = btn.dataset.postId;
                 var msg    = 'Fix toepassen?\n\n';
-                if (fix.action === 'delete_field_group') {
-                    msg += 'Field group "' + (fix.title || '#' + postId) + '" wordt verplaatst naar de prullenbak.';
-                } else if (fix.action === 'delete_orphaned_meta') {
+                if (fix.action === 'delete_orphaned_meta') {
                     msg += 'Meta key "' + fix.meta_key + '" verwijderen (' + fix.rows + ' rijen + referenties).';
                 } else if (fix.action === 'delete_orphaned_option') {
                     msg += 'Options voor prefix "' + fix.option_prefix + '" verwijderen (' + fix.rows + ' rijen).\n\nAlleen verweesde rijen worden verwijderd (re-verificatie server-side).';
@@ -6318,8 +4398,6 @@ function aspera_dashboard_widget_script(): void {
                     }
                 } else if (fix.action === 'enable_page_link_allow_null') {
                     msg += 'Allow null inschakelen op page-link "' + (fix.label || fix.field_key) + '".\n\nHet veld kan daarna leeggelaten worden.';
-                } else if (fix.action === 'disable_wpb_modules') {
-                    msg += 'Alle WPBakery Module Manager modules worden uitgeschakeld (optie "wpb_js_modules" overschreven).\n\nDit lost in één keer alle actieve-module violations op.';
                 } else if (fix.action === 'delete_taxonomy_backup') {
                     msg += 'Backup-option "' + fix.option_name + '" verwijderen';
                     if (fix.row_count) msg += ' (' + fix.row_count + ' vastgelegde rijen';
@@ -6334,14 +4412,17 @@ function aspera_dashboard_widget_script(): void {
                     msg += fix.count + ' option(s) met prefix "' + fix.prefix + '" worden verwijderd (herkomst: ' + (fix.plugin_slug || 'onbekend') + ', plugin inactief).';
                 } else if (fix.action === 'delete_impreza_leftover_options') {
                     msg += fix.count + ' option(s) van ' + fix.label + ' worden verwijderd (thema/plugin niet meer geïnstalleerd).\n\nVooraf wordt een backup gemaakt in een eigen option, zodat de waarden met de hand terug te zetten zijn.';
+                } else if (fix.action === 'delete_impreza_leftover_posts') {
+                    msg += fix.count + ' post(s) van type "' + fix.post_type + '" (' + fix.label + ') worden definitief verwijderd, inclusief revisies en postmeta.\n\nVooraf wordt een backup gemaakt in een eigen option.';
+                    if (fix.has_content) msg += '\n\nLET OP: dit type bevat eigen inhoud van de site. Controleer eerst of die is overgezet.';
+                } else if (fix.action === 'delete_impreza_leftover_meta') {
+                    msg += fix.count + ' postmeta-rij(en) van ' + fix.label + ' worden verwijderd.\n\nVooraf wordt een backup gemaakt in een eigen option.';
+                } else if (fix.action === 'delete_theme_mwai_log') {
+                    msg += 'mwai.log wordt uit de themamap verwijderd.\n\nAI Engine maakt het bestand opnieuw aan bij een volgende themawijziging via MCP.';
                 } else if (fix.action === 'delete_orphaned_plugin_meta') {
                     msg += fix.count + ' postmeta-rij(en) met prefix "' + fix.prefix + '" worden verwijderd (herkomst: ' + (fix.plugin_slug || 'onbekend') + ', plugin inactief).';
-                } else if (fix.action === 'set_theme_option') {
-                    msg += 'Theme option "' + fix.theme_option + '" wordt op ' + fix.after + ' gezet in Theme Options > Advanced.\n\nDe wijziging is omkeerbaar via dezelfde optie in het framework.';
                 } else if (fix.action === 'delete_cptui_data') {
                     msg += (fix.description || 'Option "cptui_post_types" wordt verwijderd uit wp_options.') + '\n\nCPTUI-plugin is inactief; ACF blijft leidend voor de post type-registratie.';
-                } else if (fix.action === 'set_responsive_breakpoints') {
-                    msg += (fix.description || 'De drie breakpoint-breedtes van dit element worden op de Aspera-standaard gezet.') + '\n\nAlleen de drie breedte-attributen van deze shortcode worden herschreven; het kolomaantal en alle overige attributen blijven ongewijzigd.';
                 } else {
                     msg += 'Actie: ' + fix.action + '\nAttribuut: ' + fix.attribute;
                     if (fix.value) msg += '\nWaarde: ' + fix.value;
@@ -6354,7 +4435,6 @@ function aspera_dashboard_widget_script(): void {
                 if (fix.meta_key) body += '&meta_key=' + encodeURIComponent(fix.meta_key);
                 if (fix.option_prefix) body += '&option_prefix=' + encodeURIComponent(fix.option_prefix);
                 if (fix.option_name) body += '&option_name=' + encodeURIComponent(fix.option_name);
-                if (fix.theme_option) body += '&theme_option=' + encodeURIComponent(fix.theme_option);
                 if (fix.taxonomy_slug) body += '&taxonomy_slug=' + encodeURIComponent(fix.taxonomy_slug);
                 if (fix.before) body += '&before=' + encodeURIComponent(fix.before);
                 if (fix.after !== undefined) body += '&after=' + encodeURIComponent(fix.after);
@@ -6436,59 +4516,6 @@ function aspera_dashboard_widget_script(): void {
             });
             searchInput.addEventListener('keydown', function (e) {
                 if (e.key === 'Escape') { searchInput.value = ''; applySearch(); }
-            });
-        }
-
-        // ── Fix-all fixable queue ─────────────────────────────────────────
-        var fixAllBtn = document.getElementById('aspera-fixall-btn');
-        if (fixAllBtn) {
-            fixAllBtn.addEventListener('click', function () {
-                var safeActions = ['add_attribute', 'remove_attribute', 'replace_value'];
-                var fixes = [];
-                document.querySelectorAll('.aspera-fix-btn').forEach(function (btn) {
-                    if (btn.disabled) return;
-                    if (btn.closest('.aspera-cat-disabled')) return;
-                    try {
-                        var fix = JSON.parse(btn.dataset.fix);
-                        if (fix && safeActions.indexOf(fix.action) !== -1) {
-                            fixes.push({ btn: btn, fix: fix, postId: btn.dataset.postId, nonce: btn.dataset.nonce });
-                        }
-                    } catch (e) {}
-                });
-                if (!fixes.length) { alert('Geen fixable shortcode-meldingen gevonden.'); return; }
-                if (!confirm('Pas ' + fixes.length + ' shortcode-fixes toe? Verwijderingen (orphaned meta, scheduled actions) zijn uitgesloten en moeten individueel worden bevestigd.')) return;
-
-                fixAllBtn.disabled = true;
-                var status   = document.getElementById('aspera-fixall-status');
-                var done     = 0;
-                var failures = [];
-                var i        = 0;
-
-                function next() {
-                    if (i >= fixes.length) {
-                        var msg = 'Klaar: ' + done + '/' + fixes.length + ' toegepast';
-                        if (failures.length) msg += ', ' + failures.length + ' mislukt';
-                        if (status) status.textContent = msg;
-                        runAudit(msg + ' — audit wordt vernieuwd…');
-                        return;
-                    }
-                    var item = fixes[i++];
-                    if (status) status.textContent = i + '/' + fixes.length + '…';
-                    var body = 'action=aspera_apply_fix&nonce=' + encodeURIComponent(item.nonce)
-                        + '&fix_action=' + encodeURIComponent(item.fix.action)
-                        + '&post_id=' + encodeURIComponent(item.postId);
-                    if (item.fix.before) body += '&before=' + encodeURIComponent(item.fix.before);
-                    if (item.fix.after !== undefined) body += '&after=' + encodeURIComponent(item.fix.after);
-                    fetch(ajaxurl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body })
-                        .then(function (r) { return r.json(); })
-                        .then(function (data) {
-                            if (data && data.success) { done++; item.btn.disabled = true; item.btn.textContent = '✓'; item.btn.style.background = '#00a32a'; }
-                            else { failures.push(item); }
-                            next();
-                        })
-                        .catch(function () { failures.push(item); next(); });
-                }
-                next();
             });
         }
 
@@ -6623,123 +4650,6 @@ function aspera_dashboard_widget_script(): void {
 add_action( 'rest_api_init', function () {
 
     /**
-     * GET /wp-json/aspera/v1/wpb/{id}
-     * Parseert WPBakery post_content en geeft alleen elementen terug
-     * met condities of ACF-veldverwijzingen. Ondersteunt uitbreiding
-     * via de filter 'aspera_field_patterns'.
-     */
-    register_rest_route( 'aspera/v1', '/wpb/(?P<id>\d+)', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            $id      = (int) $req['id'];
-            $content = get_post_field( 'post_content', $id, 'raw' );
-
-            if ( ! $content ) {
-                return new WP_Error( 'not_found', 'Post niet gevonden of leeg.', [ 'status' => 404 ] );
-            }
-
-            // Standaard patronen voor ACF-veldverwijzingen; uitbreidbaar per site
-            $field_patterns = apply_filters( 'aspera_field_patterns', [
-                '/\{\{([\w_]+)\}\}/',   // {{veldnaam}} — UpSolution/US
-                '/\bkey="([\w_]+)"/',   // key="veldnaam" — us_post_custom_field
-            ] );
-
-            // Structurele containers: altijd tonen met relevante attributen
-            $structural = [
-                'vc_row'          => [ 'el_id', 'el_class', 'scroll_effect', 'css', 'us_bg_image_source', 'us_bg_image', 'us_bg_show', 'us_bg_video', 'us_bg_video_disable_width' ],
-                'vc_column'       => [ 'width', 'el_class', 'css' ],
-                'vc_row_inner'    => [ 'el_class' ],
-                'vc_column_inner' => [ 'width', 'el_class' ],
-            ];
-
-            // Helper: haal een specifiek attribuut op
-            $get_attr = function ( string $name, string $attrs ): ?string {
-                return preg_match( '/\b' . preg_quote( $name, '/' ) . '="([^"]*)"/', $attrs, $v ) ? $v[1] : null;
-            };
-
-            // Alle shortcode-tags + attributen ophalen
-            preg_match_all( '/\[(\w+)((?:"[^"]*"|\'[^\']*\'|[^\]])*)\]/', $content, $matches, PREG_SET_ORDER );
-
-            $elements = [];
-
-            foreach ( $matches as $m ) {
-                $tag   = $m[1];
-                $attrs = $m[2];
-
-                // Condities decoderen (WPBakery standaard: URL-encoded JSON)
-                $conditions = [];
-                if ( preg_match( '/conditions="([^"]+)"/', $attrs, $cond ) ) {
-                    $decoded = json_decode( urldecode( $cond[1] ), true );
-                    if ( is_array( $decoded ) ) {
-                        $conditions = array_map( function ( $c ) {
-                            $field = is_array( $c ) ? aspera_wpb_condition_field_name( $c ) : '';
-                            return array_filter( [
-                                'field'    => $field !== '' ? $field : null,
-                                'mode'     => $c['cf_mode'] ?? null,
-                                'value'    => $c['cf_value'] ?? null,
-                                'param'    => $c['param'] ?? null,
-                            ] );
-                        }, $decoded );
-                    }
-                }
-
-                // ACF-veldverwijzingen ophalen via configureerbare patronen
-                $field_refs = [];
-                foreach ( $field_patterns as $pattern ) {
-                    if ( preg_match_all( $pattern, $attrs, $f ) ) {
-                        $field_refs = array_merge( $field_refs, array_filter( $f[1] ) );
-                    }
-                }
-                $field_refs = array_values( array_unique( $field_refs ) );
-
-                // us_btn: link= URL-encoded JSON met custom_field verwijzing
-                if ( $tag === 'us_btn' && preg_match( '/\blink="([^"]+)"/', $attrs, $link_match ) ) {
-                    $link_data = json_decode( urldecode( $link_match[1] ), true );
-                    if ( isset( $link_data['type'], $link_data['custom_field'] )
-                         && $link_data['type'] === 'custom_field'
-                         && ! empty( $link_data['custom_field'] ) ) {
-                        $field_refs[] = $link_data['custom_field'];
-                        $field_refs   = array_values( array_unique( $field_refs ) );
-                    }
-                }
-
-                // Structurele containers: altijd opnemen, alleen niet-lege attributen tonen
-                if ( isset( $structural[ $tag ] ) ) {
-                    $struct_attrs = [];
-                    foreach ( $structural[ $tag ] as $attr_name ) {
-                        $val = $get_attr( $attr_name, $attrs );
-                        if ( $val !== null && $val !== '' ) {
-                            $struct_attrs[ $attr_name ] = $val;
-                        }
-                    }
-                    $entry = [ 'tag' => $tag ];
-                    if ( $conditions )   $entry['conditions'] = $conditions;
-                    if ( $field_refs )   $entry['fields']     = $field_refs;
-                    if ( $struct_attrs ) $entry['attrs']      = $struct_attrs;
-                    $elements[] = $entry;
-
-                // Overige elementen: alleen opnemen bij condities of veldverwijzingen
-                } elseif ( $conditions || $field_refs ) {
-                    $entry = [
-                        'tag'        => $tag,
-                        'conditions' => $conditions,
-                        'fields'     => $field_refs,
-                    ];
-                    $el_class = $get_attr( 'el_class', $attrs );
-                    if ( $el_class !== null && $el_class !== '' ) {
-                        $entry['attrs'] = [ 'el_class' => $el_class ];
-                    }
-                    $elements[] = $entry;
-                }
-            }
-
-            return $elements;
-        },
-    ] );
-
-    /**
      * GET /wp-json/aspera/v1/acf/group/{id}
      * Geeft ACF field group terug als schone JSON:
      * naam, key, type, choices en conditional_logic per veld.
@@ -6826,6 +4736,15 @@ add_action( 'rest_api_init', function () {
                 'posts_per_page' => -1,
             ] );
 
+            // Groepen die alleen in Local JSON of PHP bestaan hebben geen post.
+            $db_keys     = wp_list_pluck( $groups, 'post_name' );
+            $local_count = 0;
+            foreach ( acf_get_field_groups() as $lg ) {
+                if ( empty( $lg['active'] ) || ! empty( $lg['ID'] ) || in_array( $lg['key'], $db_keys, true ) ) continue;
+                $groups[] = (object) [ 'ID' => 0, 'post_title' => $lg['title'], 'post_content' => '', 'group_key' => $lg['key'] ];
+                $local_count++;
+            }
+
             $violations  = [];
             $group_count = count( $groups );
             $sev_map     = [
@@ -6834,68 +4753,10 @@ add_action( 'rest_api_init', function () {
                 'mixed_choice_key_types'       => 'warning',
                 'wysiwyg_media_upload_enabled' => 'warning',
                 'page_link_missing_allow_null' => 'warning',
-                'wrong_group_name_prefix'      => 'warning',
             ];
 
             foreach ( $groups as $group ) {
-                // Field group naming convention check
-                $group_content   = maybe_unserialize( $group->post_content );
-                $expected_prefix = null;
-                if ( is_array( $group_content ) && ! empty( $group_content['location'] ) ) {
-                    foreach ( $group_content['location'] as $rule_group ) {
-                        foreach ( $rule_group as $rule ) {
-                            if ( $rule['param'] === 'options_page' ) {
-                                $expected_prefix = 'OPT - ';
-                                break 2;
-                            }
-                            if ( $rule['param'] === 'post_type' && $rule['value'] === 'page' ) {
-                                $expected_prefix = 'Page - ';
-                                break 2;
-                            }
-                            if ( $rule['param'] === 'post_type' && $rule['value'] !== 'page' && $rule['value'] !== 'post' ) {
-                                $expected_prefix = 'CPT - ';
-                                break 2;
-                            }
-                            if ( $rule['param'] === 'taxonomy' ) {
-                                $expected_prefix = 'TAX - ';
-                                break 2;
-                            }
-                            // post_taxonomy hangt de groep aan posts MET een term,
-                            // niet aan het term-scherm zelf. De prefix volgt daarom het
-                            // post type waarop de taxonomie geregistreerd is. Staat die
-                            // op meerdere types, dan is de prefix niet af te leiden en
-                            // stellen we niets vast (handboek sectie 8: liever niets
-                            // melden dan stilzwijgend onjuist melden).
-                            if ( $rule['param'] === 'post_taxonomy' ) {
-                                $tax_name = explode( ':', (string) $rule['value'] )[0];
-                                $tax_obj  = $tax_name !== '' ? get_taxonomy( $tax_name ) : false;
-                                $tax_types = ( $tax_obj && ! empty( $tax_obj->object_type ) )
-                                    ? array_values( array_unique( (array) $tax_obj->object_type ) )
-                                    : [];
-                                if ( count( $tax_types ) === 1 ) {
-                                    if ( $tax_types[0] === 'page' ) {
-                                        $expected_prefix = 'Page - ';
-                                        break 2;
-                                    }
-                                    if ( $tax_types[0] !== 'post' ) {
-                                        $expected_prefix = 'CPT - ';
-                                        break 2;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if ( $expected_prefix !== null && strpos( $group->post_title, $expected_prefix ) !== 0 ) {
-                    $violations[] = [
-                        'rule'     => 'wrong_group_name_prefix',
-                        'severity' => 'warning',
-                        'post_id'  => $group->ID,
-                        'detail'   => '"' . $group->post_title . '" — verwacht prefix "' . $expected_prefix . '"',
-                    ];
-                }
-
-                $result = aspera_validate_acf_group( $group->ID );
+                $result = aspera_validate_acf_group( $group->ID ?: $group->group_key );
                 if ( empty( $result['fields'] ) ) continue;
 
                 foreach ( $result['issues'] as $issue ) {
@@ -6935,7 +4796,8 @@ add_action( 'rest_api_init', function () {
                     ];
 
                     // Deterministische fix: allow_null aanzetten op het page_link-veld
-                    if ( $t === 'page_link_missing_allow_null' && $key !== '' ) {
+                    // Een groep uit Local JSON hoort in het themabestand aangepast te worden.
+                    if ( $t === 'page_link_missing_allow_null' && $key !== '' && $group->ID ) {
                         $entry['proposed_fix'] = [
                             'fixable'   => true,
                             'action'    => 'enable_page_link_allow_null',
@@ -6952,6 +4814,7 @@ add_action( 'rest_api_init', function () {
                 'status'      => empty( $violations ) ? 'ok' : 'issues_found',
                 'violations'  => $violations,
                 'group_count' => $group_count,
+                'local_group_count' => $local_count,
             ];
         },
     ] );
@@ -6977,1438 +4840,6 @@ add_action( 'rest_api_init', function () {
             }
 
             return $fields ?: new WP_REST_Response( [], 200 );
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/header/{id}
-     * Geeft us_header JSON terug: elementen per breakpoint
-     * (default / laptops / tablets / mobiles), lege waarden gestript.
-     */
-    register_rest_route( 'aspera/v1', '/header/(?P<id>\d+)', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            $id   = (int) $req['id'];
-            $post = get_post( $id );
-
-            if ( ! $post || $post->post_type !== 'us_header' ) {
-                return new WP_Error( 'not_found', 'us_header post niet gevonden.', [ 'status' => 404 ] );
-            }
-
-            $data = json_decode( $post->post_content, true );
-
-            if ( ! is_array( $data ) ) {
-                return new WP_Error( 'parse_error', 'Kon post_content niet als JSON parsen.', [ 'status' => 500 ] );
-            }
-
-            $breakpoints = [ 'default', 'laptops', 'tablets', 'mobiles' ];
-            $result      = [];
-
-            foreach ( $breakpoints as $bp ) {
-                if ( ! isset( $data[ $bp ] ) ) continue;
-
-                $bp_data  = $data[ $bp ];
-                $layout   = $bp_data['layout'] ?? null;
-                $options  = isset( $bp_data['options'] ) ? aspera_strip_empty( $bp_data['options'] ) : [];
-                $elements = [];
-
-                if ( isset( $bp_data['elements'] ) && is_array( $bp_data['elements'] ) ) {
-                    foreach ( $bp_data['elements'] as $el_id => $el ) {
-                        $elements[ $el_id ] = aspera_strip_empty( $el );
-                    }
-                }
-
-                $result[ $bp ] = array_filter( [
-                    'layout'   => $layout,
-                    'options'  => $options ?: null,
-                    'elements' => $elements ?: null,
-                ] );
-            }
-
-            return $result;
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/header/migrate/{id}
-     * Normaliseert een us_header door deprecated breakpoint-waarden te uniformeren
-     * en hoogte-anomalieën te rapporteren. Schrijft het resultaat terug naar de post.
-     *
-     * Auto-fix (kopieer default → alle breakpoints):
-     *   - Kleuren (alle *_bg_color, *_text_color, *_hover_color, *_transparent_*)
-     *   - Fullwidth (top_fullwidth, middle_fullwidth, bottom_fullwidth)
-     *   - Shadow
-     *   - scroll_breakpoint
-     *   - Lege layout posities verwijderen
-     *
-     * Observaties (rapporteren, niet auto-fixen):
-     *   - Centering-verschillen tussen breakpoints
-     *   - Hoogte-anomalieën per zone (top/middle/bottom, regular + sticky)
-     *   - Element hoogte-anomalieën (height_default > height_laptops > etc.)
-     *   - Orientation: tablets/mobiles moeten altijd horizontal zijn
-     *   - Width-inconsistentie tussen vertical breakpoints
-     */
-    register_rest_route( 'aspera/v1', '/header/migrate/(?P<id>\d+)', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            $id   = (int) $req['id'];
-            $post = get_post( $id );
-
-            if ( ! $post || $post->post_type !== 'us_header' ) {
-                return new WP_Error( 'not_found', 'us_header post niet gevonden.', [ 'status' => 404 ] );
-            }
-
-            $raw  = json_decode( $post->post_content, true );
-            if ( ! is_array( $raw ) ) {
-                return new WP_Error( 'parse_error', 'Kon post_content niet als JSON parsen.', [ 'status' => 500 ] );
-            }
-
-            $breakpoints     = [ 'laptops', 'tablets', 'mobiles' ];
-            $zones           = [ 'top', 'middle', 'bottom' ];
-            $changes         = [];
-            $observations    = [];
-            $default_options = $raw['default']['options'] ?? [];
-
-            // --- 1. Auto-fix: kopieer deprecated opties van default naar breakpoints ---
-
-            // Kleur-opties per zone
-            $color_suffixes = [
-                '_bg_color', '_text_color', '_text_hover_color',
-                '_transparent_bg_color', '_transparent_text_color', '_transparent_text_hover_color',
-            ];
-            $color_keys = [];
-            foreach ( $zones as $zone ) {
-                foreach ( $color_suffixes as $suffix ) {
-                    $color_keys[] = $zone . $suffix;
-                }
-            }
-
-            // Fullwidth per zone
-            $fullwidth_keys = [];
-            foreach ( $zones as $zone ) {
-                $fullwidth_keys[] = $zone . '_fullwidth';
-            }
-
-            // Globale opties
-            $global_keys = [ 'shadow', 'scroll_breakpoint' ];
-
-            $all_fix_keys = array_merge( $color_keys, $fullwidth_keys, $global_keys );
-
-            foreach ( $breakpoints as $bp ) {
-                if ( ! isset( $raw[ $bp ]['options'] ) ) continue;
-
-                foreach ( $all_fix_keys as $key ) {
-                    if ( ! array_key_exists( $key, $default_options ) ) continue;
-
-                    $default_val = $default_options[ $key ];
-                    $bp_val      = $raw[ $bp ]['options'][ $key ] ?? null;
-
-                    if ( $bp_val !== null && $bp_val !== $default_val ) {
-                        $changes[] = [
-                            'breakpoint' => $bp,
-                            'key'        => $key,
-                            'old'        => $bp_val,
-                            'new'        => $default_val,
-                        ];
-                    }
-
-                    $raw[ $bp ]['options'][ $key ] = $default_val;
-                }
-            }
-
-            // --- 2. Auto-fix: lege layout posities verwijderen ---
-
-            $all_bps = array_merge( [ 'default' ], $breakpoints );
-            foreach ( $all_bps as $bp ) {
-                if ( ! isset( $raw[ $bp ]['layout'] ) ) continue;
-                $layout = $raw[ $bp ]['layout'];
-                foreach ( $layout as $pos => $items ) {
-                    if ( $pos === 'hidden' ) continue;
-                    if ( is_array( $items ) && empty( $items ) ) {
-                        unset( $raw[ $bp ]['layout'][ $pos ] );
-                        $changes[] = [
-                            'breakpoint' => $bp,
-                            'key'        => "layout.{$pos}",
-                            'old'        => '[]',
-                            'new'        => '(removed)',
-                        ];
-                    }
-                }
-            }
-
-            // --- 3. Observatie: centering-verschillen ---
-
-            $centering_keys = [];
-            foreach ( $zones as $zone ) {
-                $centering_keys[] = $zone . '_centering';
-            }
-
-            foreach ( $centering_keys as $key ) {
-                $default_val = $default_options[ $key ] ?? null;
-                if ( $default_val === null ) continue;
-
-                foreach ( $breakpoints as $bp ) {
-                    $bp_val = $raw[ $bp ]['options'][ $key ] ?? null;
-                    if ( $bp_val !== null && $bp_val !== $default_val ) {
-                        $observations[] = [
-                            'type'       => 'centering_difference',
-                            'key'        => $key,
-                            'breakpoint' => $bp,
-                            'default'    => $default_val,
-                            'value'      => $bp_val,
-                        ];
-                    }
-                }
-            }
-
-            // --- 4. Observatie: hoogte-anomalieën per zone ---
-
-            $height_suffixes = [ '_height', '_sticky_height' ];
-            $bp_order        = [ 'default', 'laptops', 'tablets', 'mobiles' ];
-            $sticky_enabled  = (int) ( $default_options['sticky'] ?? 0 );
-
-            foreach ( $zones as $zone ) {
-                // Skip zone als deze uitgeschakeld is (top_show/bottom_show = 0)
-                // Middle zone heeft geen show-toggle, is altijd zichtbaar
-                if ( $zone !== 'middle' ) {
-                    $zone_show = (int) ( $default_options[ $zone . '_show' ] ?? 1 );
-                    if ( $zone_show === 0 ) continue;
-                }
-
-                foreach ( $height_suffixes as $suffix ) {
-                    // Skip sticky checks als sticky uitgeschakeld is
-                    if ( $suffix === '_sticky_height' && ! $sticky_enabled ) continue;
-
-                    $key    = $zone . $suffix;
-                    $values = [];
-
-                    foreach ( $bp_order as $bp ) {
-                        $val = $raw[ $bp ]['options'][ $key ] ?? null;
-                        if ( $val !== null ) {
-                            $values[ $bp ] = $val;
-                        }
-                    }
-
-                    if ( count( $values ) < 2 ) continue;
-
-                    // Vergelijk: kleiner breakpoint mag niet groter zijn dan groter breakpoint
-                    $prev_bp  = null;
-                    $prev_num = null;
-                    foreach ( $bp_order as $bp ) {
-                        if ( ! isset( $values[ $bp ] ) ) continue;
-                        $num = (int) $values[ $bp ];
-                        if ( $prev_bp !== null && $num > $prev_num ) {
-                            $observations[] = [
-                                'type'       => 'height_anomaly',
-                                'zone'       => $zone,
-                                'key'        => $key,
-                                'breakpoint' => $bp,
-                                'value'      => $values[ $bp ],
-                                'larger_than' => $prev_bp,
-                                'reference'  => $values[ $prev_bp ],
-                                'detail'     => "{$bp} ({$values[$bp]}) > {$prev_bp} ({$values[$prev_bp]})",
-                            ];
-                        }
-                        $prev_bp  = $bp;
-                        $prev_num = $num;
-                    }
-                }
-            }
-
-            // --- 5. Observatie: orientation per breakpoint ---
-            // Beleid: tablets en mobiles zijn altijd horizontal.
-            // Default en laptops mogen vertical zijn.
-            // Width moet gelijk zijn over alle vertical breakpoints.
-
-            $ver_widths = [];
-            foreach ( $all_bps as $bp ) {
-                $bp_opts     = $raw[ $bp ]['options'] ?? [];
-                $orientation = $bp_opts['orientation'] ?? 'hor';
-                $width       = $bp_opts['width'] ?? '';
-
-                if ( in_array( $bp, [ 'tablets', 'mobiles' ], true ) && $orientation === 'ver' ) {
-                    $observations[] = [
-                        'type'       => 'orientation_vertical_forbidden',
-                        'breakpoint' => $bp,
-                        'value'      => $orientation,
-                        'detail'     => "{$bp} heeft vertical orientation — moet altijd horizontal zijn",
-                    ];
-                }
-
-                if ( $orientation === 'ver' && $width !== '' ) {
-                    $ver_widths[ $bp ] = $width;
-                }
-            }
-
-            // Width-consistentie over vertical breakpoints
-            if ( count( $ver_widths ) > 1 ) {
-                $unique_widths = array_unique( array_values( $ver_widths ) );
-                if ( count( $unique_widths ) > 1 ) {
-                    $parts = [];
-                    foreach ( $ver_widths as $bp => $w ) {
-                        $parts[] = "{$bp}: {$w}";
-                    }
-                    $observations[] = [
-                        'type'       => 'orientation_inconsistent_width',
-                        'widths'     => $ver_widths,
-                        'detail'     => 'Vertical breakpoints hebben verschillende width: ' . implode( ', ', $parts ),
-                    ];
-                }
-            }
-
-            // --- 5b. Observatie: custom breakpoints ---
-            // Beleid: custom breakpoints zijn meestal onnodig (thema regelt dit).
-            // Als ze aan staan: kleiner device mag nooit een hogere breakpoint-waarde hebben.
-
-            $bp_device_order = [ 'laptops', 'tablets', 'mobiles' ];
-            $custom_bp_values = [];
-
-            foreach ( $bp_device_order as $bp ) {
-                $bp_opts   = $raw[ $bp ]['options'] ?? [];
-                $is_custom = ( $bp_opts['custom_breakpoint'] ?? 0 ) == 1;
-
-                if ( $is_custom ) {
-                    $bp_val = (int) $bp_opts['breakpoint'];
-                    $custom_bp_values[ $bp ] = $bp_val;
-
-                    $observations[] = [
-                        'type'       => 'custom_breakpoint_active',
-                        'breakpoint' => $bp,
-                        'value'      => $bp_opts['breakpoint'],
-                        'detail'     => "{$bp} heeft custom breakpoint ({$bp_opts['breakpoint']}) — meestal onnodig, thema reguleert dit",
-                    ];
-                }
-            }
-
-            // Controleer afschaling: kleiner device mag niet hoger zijn dan groter device
-            $prev_bp  = null;
-            $prev_val = null;
-            foreach ( $bp_device_order as $bp ) {
-                if ( ! isset( $custom_bp_values[ $bp ] ) ) continue;
-                if ( $prev_bp !== null && $custom_bp_values[ $bp ] >= $prev_val ) {
-                    $observations[] = [
-                        'type'         => 'custom_breakpoint_invalid_order',
-                        'breakpoint'   => $bp,
-                        'value'        => $custom_bp_values[ $bp ] . 'px',
-                        'larger_than'  => $prev_bp,
-                        'reference'    => $prev_val . 'px',
-                        'detail'       => "{$bp} ({$custom_bp_values[$bp]}px) >= {$prev_bp} ({$prev_val}px) — kleiner device mag geen hogere of gelijke breakpoint hebben",
-                    ];
-                }
-                $prev_bp  = $bp;
-                $prev_val = $custom_bp_values[ $bp ];
-            }
-
-            // --- 5c. Custom breakpoints vs site_content_width ---
-
-            $theme_opts    = get_option( 'usof_options_Impreza', [] );
-            $content_width = is_array( $theme_opts ) && isset( $theme_opts['site_content_width'] )
-                ? (int) $theme_opts['site_content_width']
-                : null;
-
-            if ( $content_width !== null ) {
-                foreach ( $custom_bp_values as $bp => $bp_val ) {
-                    if ( $bp_val > $content_width ) {
-                        $observations[] = [
-                            'type'       => 'custom_breakpoint_exceeds_content_width',
-                            'breakpoint' => $bp,
-                            'value'      => $bp_val . 'px',
-                            'reference'  => $content_width . 'px',
-                            'detail'     => "{$bp} custom breakpoint ({$bp_val}px) > site_content_width ({$content_width}px)",
-                        ];
-                    }
-                }
-            }
-
-            // --- 5d. Menu mobile_width checks ---
-
-            // De mobile-menu trigger mag tot en met de site-breedte liggen: een menu dat
-            // eerder omklapt dan de header-breakpoint is een geldige keuze. Alleen boven
-            // site_content_width is de trigger echt te hoog.
-            if ( isset( $raw['data'] ) && is_array( $raw['data'] ) ) {
-                foreach ( $raw['data'] as $el_id => $el ) {
-                    if ( strpos( $el_id, 'menu:' ) !== 0 ) continue;
-                    $mw = isset( $el['mobile_width'] ) ? (int) $el['mobile_width'] : null;
-                    if ( $mw === null ) continue;
-
-                    if ( $mw > 10000 ) {
-                        $observations[] = [
-                            'type'    => 'menu_mobile_always',
-                            'element' => $el_id,
-                            'value'   => $el['mobile_width'],
-                            'detail'  => "{$el_id}: mobile_width ({$el['mobile_width']}) > 10000px — always-hamburger patroon",
-                        ];
-                    } elseif ( $content_width !== null && $mw > $content_width ) {
-                        $observations[] = [
-                            'type'      => 'menu_mobile_exceeds_content_width',
-                            'element'   => $el_id,
-                            'value'     => $el['mobile_width'],
-                            'reference' => $content_width . 'px',
-                            'detail'    => "{$el_id}: mobile_width ({$el['mobile_width']}) > site_content_width ({$content_width}px) — ongebruikelijk",
-                        ];
-                    }
-                }
-            }
-
-            // --- 5e. Observatie: element hoogte-anomalieën ---
-
-            $el_bp_map = [
-                'height_default' => 'default',
-                'height_laptops' => 'laptops',
-                'height_tablets' => 'tablets',
-                'height_mobiles' => 'mobiles',
-            ];
-            $el_sticky_map = [
-                'height_sticky'         => 'default',
-                'height_sticky_laptops' => 'laptops',
-                'height_sticky_tablets' => 'tablets',
-                'height_sticky_mobiles' => 'mobiles',
-            ];
-
-            if ( isset( $raw['data'] ) && is_array( $raw['data'] ) ) {
-                foreach ( $raw['data'] as $el_id => $el ) {
-                    // Reguliere hoogtes (+ sticky als sticky ingeschakeld)
-                    $el_maps = [ $el_bp_map ];
-                    if ( $sticky_enabled ) {
-                        $el_maps[] = $el_sticky_map;
-                    }
-                    foreach ( $el_maps as $map ) {
-                        $values = [];
-                        foreach ( $map as $el_key => $bp ) {
-                            if ( isset( $el[ $el_key ] ) && $el[ $el_key ] !== '' ) {
-                                $values[ $bp ] = $el[ $el_key ];
-                            }
-                        }
-
-                        if ( count( $values ) < 2 ) continue;
-
-                        $prev_bp  = null;
-                        $prev_num = null;
-                        foreach ( $bp_order as $bp ) {
-                            if ( ! isset( $values[ $bp ] ) ) continue;
-                            $num = (int) $values[ $bp ];
-                            if ( $prev_bp !== null && $num > $prev_num ) {
-                                $label = ( $map === $el_sticky_map ) ? 'sticky' : 'regular';
-                                $observations[] = [
-                                    'type'        => 'element_height_anomaly',
-                                    'element'     => $el_id,
-                                    'height_type' => $label,
-                                    'breakpoint'  => $bp,
-                                    'value'       => $values[ $bp ],
-                                    'larger_than' => $prev_bp,
-                                    'reference'   => $values[ $prev_bp ],
-                                    'detail'      => "{$el_id} {$label}: {$bp} ({$values[$bp]}) > {$prev_bp} ({$values[$prev_bp]})",
-                                ];
-                            }
-                            $prev_bp  = $bp;
-                            $prev_num = $num;
-                        }
-                    }
-                }
-            }
-
-            // --- 6. Schrijf gecleande JSON terug ---
-
-            $new_json = wp_json_encode( $raw, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
-
-            wp_update_post( [
-                'ID'           => $id,
-                'post_content' => $new_json,
-            ] );
-
-            return [
-                'header_id'    => $id,
-                'title'        => $post->post_title,
-                'status'       => 'migrated',
-                'changes'      => count( $changes ),
-                'change_log'   => $changes,
-                'observations' => $observations,
-            ];
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/header/validate
-     * Read-only validatie van alle us_header posts op configuratiefouten:
-     * custom breakpoint volgorde, exceeds content width, orientation, menu mobile_width.
-     * Tegenhanger van /header/migrate (schrijftool) — deze endpoint schrijft niets terug.
-     */
-    register_rest_route( 'aspera/v1', '/header/validate', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            $headers = get_posts( [
-                'post_type'      => 'us_header',
-                'post_status'    => 'publish',
-                'posts_per_page' => -1,
-            ] );
-
-            $theme_opts    = get_option( 'usof_options_Impreza', [] );
-            $content_width = is_array( $theme_opts ) && isset( $theme_opts['site_content_width'] )
-                ? (int) $theme_opts['site_content_width']
-                : null;
-
-            $bp_device_order = [ 'laptops', 'tablets', 'mobiles' ];
-            $violations      = [];
-            $observations    = [];
-
-            foreach ( $headers as $post ) {
-                $raw = json_decode( $post->post_content, true );
-                if ( ! is_array( $raw ) ) continue;
-
-                $title            = $post->post_title;
-                $custom_bp_values = [];
-
-                // ── Custom breakpoints ────────────────────────────────────
-                foreach ( $bp_device_order as $bp ) {
-                    $bp_opts   = $raw[ $bp ]['options'] ?? [];
-                    $is_custom = ( $bp_opts['custom_breakpoint'] ?? 0 ) == 1;
-                    if ( ! $is_custom ) continue;
-
-                    $bp_val = (int) $bp_opts['breakpoint'];
-                    $custom_bp_values[ $bp ] = $bp_val;
-
-                    $observations[] = [
-                        'rule'     => 'custom_breakpoint_active',
-                        'severity' => 'observation',
-                        'post_id'  => $post->ID,
-                        'detail'   => $title . ': ' . $bp . ' heeft custom breakpoint (' . $bp_opts['breakpoint'] . ')',
-                    ];
-                }
-
-                // Ongeldige volgorde: kleiner device >= groter device
-                $prev_bp  = null;
-                $prev_val = null;
-                foreach ( $bp_device_order as $bp ) {
-                    if ( ! isset( $custom_bp_values[ $bp ] ) ) { $prev_bp = null; $prev_val = null; continue; }
-                    if ( $prev_bp !== null && $custom_bp_values[ $bp ] >= $prev_val ) {
-                        $violations[] = [
-                            'rule'     => 'custom_breakpoint_invalid_order',
-                            'severity' => 'error',
-                            'post_id'  => $post->ID,
-                            'detail'   => $title . ': ' . $bp . ' (' . $custom_bp_values[ $bp ] . 'px) >= ' . $prev_bp . ' (' . $prev_val . 'px) — kleiner device mag geen hogere breakpoint hebben',
-                        ];
-                    }
-                    $prev_bp  = $bp;
-                    $prev_val = $custom_bp_values[ $bp ];
-                }
-
-                // Custom breakpoint > site_content_width
-                if ( $content_width !== null ) {
-                    foreach ( $custom_bp_values as $bp => $bp_val ) {
-                        if ( $bp_val > $content_width ) {
-                            $violations[] = [
-                                'rule'     => 'custom_breakpoint_exceeds_content_width',
-                                'severity' => 'warning',
-                                'post_id'  => $post->ID,
-                                'detail'   => $title . ': ' . $bp . ' (' . $bp_val . 'px) > site_content_width (' . $content_width . 'px)',
-                            ];
-                        }
-                    }
-                }
-
-                // ── Orientation: tablets en mobiles moeten horizontal zijn ─
-                foreach ( [ 'tablets', 'mobiles' ] as $bp ) {
-                    $orientation = $raw[ $bp ]['options']['orientation'] ?? 'hor';
-                    if ( $orientation === 'ver' ) {
-                        $violations[] = [
-                            'rule'     => 'orientation_vertical_forbidden',
-                            'severity' => 'error',
-                            'post_id'  => $post->ID,
-                            'detail'   => $title . ': ' . $bp . ' heeft vertical orientation — moet altijd horizontal zijn',
-                        ];
-                    }
-                }
-
-                // ── Scroll breakpoint checks ──────────────────────────────
-                $sb_values = [];
-                foreach ( [ 'default', 'laptops', 'tablets', 'mobiles' ] as $bp ) {
-                    $sb = $raw[ $bp ]['options']['scroll_breakpoint'] ?? null;
-                    if ( $sb === null || $sb === '' ) continue;
-                    $sb_values[ $bp ] = $sb;
-                    if ( $sb !== '1px' ) {
-                        $observations[] = [
-                            'rule'     => 'scroll_breakpoint_not_1px',
-                            'severity' => 'observation',
-                            'post_id'  => $post->ID,
-                            'detail'   => $title . ': ' . $bp . ' scroll_breakpoint = ' . $sb . ' (verwacht 1px)',
-                        ];
-                    }
-                }
-                if ( count( $sb_values ) > 1 && count( array_unique( $sb_values ) ) > 1 ) {
-                    $parts = [];
-                    foreach ( $sb_values as $bp => $v ) {
-                        $parts[] = $bp . ': ' . $v;
-                    }
-                    $observations[] = [
-                        'rule'     => 'scroll_breakpoint_inconsistent',
-                        'severity' => 'observation',
-                        'post_id'  => $post->ID,
-                        'detail'   => $title . ': scroll_breakpoint inconsistent over breakpoints — ' . implode( ', ', $parts ),
-                    ];
-                }
-
-                // ── Centering checks per zone per breakpoint ──────────────
-                // Regel: centering=1 is alleen correct als center gevuld is EN
-                // (left OF right gevuld). Bij elke andere staat moet centering=0.
-                foreach ( [ 'default', 'laptops', 'tablets', 'mobiles' ] as $bp ) {
-                    $bp_layout  = $raw[ $bp ]['layout'] ?? null;
-                    $bp_options = $raw[ $bp ]['options'] ?? null;
-                    if ( ! is_array( $bp_layout ) || ! is_array( $bp_options ) ) continue;
-
-                    foreach ( [ 'top', 'middle', 'bottom' ] as $zone ) {
-                        // Skip uitgeschakelde zones (middle is altijd actief)
-                        if ( $zone !== 'middle' ) {
-                            $show = (int) ( $bp_options[ $zone . '_show' ] ?? 1 );
-                            if ( $show === 0 ) continue;
-                        }
-
-                        $left   = ! empty( $bp_layout[ $zone . '_left' ] );
-                        $center = ! empty( $bp_layout[ $zone . '_center' ] );
-                        $right  = ! empty( $bp_layout[ $zone . '_right' ] );
-                        $cent   = (int) ( $bp_options[ $zone . '_centering' ] ?? 0 );
-
-                        $needed = $center && ( $left || $right );
-
-                        if ( ! $cent && $needed ) {
-                            $violations[] = [
-                                'rule'     => 'centering_missing',
-                                'severity' => 'warning',
-                                'post_id'  => $post->ID,
-                                'detail'   => $title . ': ' . $bp . '/' . $zone . ' heeft center + randkolom gevuld maar centering staat uit',
-                            ];
-                        } elseif ( $cent && ! $needed ) {
-                            $violations[] = [
-                                'rule'     => 'centering_unexpected',
-                                'severity' => 'warning',
-                                'post_id'  => $post->ID,
-                                'detail'   => $title . ': ' . $bp . '/' . $zone . ' heeft centering aan maar center+randkolom voorwaarde niet vervuld',
-                            ];
-                        }
-                    }
-                }
-
-                // ── Unused element checks ─────────────────────────────────
-                // Element wordt nergens daadwerkelijk gerenderd: in alle 4
-                // breakpoints staat het in `hidden`, OF in een gedeactiveerde
-                // top/bottom-zone, OF een combinatie daarvan. 0 actieve voorkomens.
-                if ( isset( $raw['data'] ) && is_array( $raw['data'] ) ) {
-                    foreach ( array_keys( $raw['data'] ) as $el_id ) {
-                        $active_placements = 0;
-                        $placement_states  = [];
-
-                        foreach ( [ 'default', 'laptops', 'tablets', 'mobiles' ] as $bp ) {
-                            $bp_layout  = $raw[ $bp ]['layout'] ?? null;
-                            $bp_options = $raw[ $bp ]['options'] ?? null;
-                            if ( ! is_array( $bp_layout ) ) continue;
-
-                            $hidden_arr = isset( $bp_layout['hidden'] ) && is_array( $bp_layout['hidden'] ) ? $bp_layout['hidden'] : [];
-                            if ( in_array( $el_id, $hidden_arr, true ) ) {
-                                $placement_states[] = $bp . ':hidden';
-                                continue;
-                            }
-
-                            foreach ( [ 'top', 'middle', 'bottom' ] as $zone ) {
-                                foreach ( [ 'left', 'center', 'right' ] as $col ) {
-                                    $cell = $bp_layout[ $zone . '_' . $col ] ?? null;
-                                    if ( ! is_array( $cell ) ) continue;
-                                    if ( ! in_array( $el_id, $cell, true ) ) continue;
-
-                                    $zone_active = true;
-                                    if ( $zone !== 'middle' ) {
-                                        $show = (int) ( $bp_options[ $zone . '_show' ] ?? 1 );
-                                        $zone_active = ( $show === 1 );
-                                    }
-
-                                    if ( $zone_active ) {
-                                        $active_placements++;
-                                        $placement_states[] = $bp . ':' . $zone . '_' . $col;
-                                    } else {
-                                        $placement_states[] = $bp . ':' . $zone . '_' . $col . ' (zone uit)';
-                                    }
-                                }
-                            }
-                        }
-
-                        if ( $active_placements === 0 && ! empty( $placement_states ) ) {
-                            $observations[] = [
-                                'rule'     => 'header_element_unused',
-                                'severity' => 'observation',
-                                'post_id'  => $post->ID,
-                                'detail'   => $title . ': element ' . $el_id . ' nergens in een actieve zone gebruikt (' . implode( ', ', $placement_states ) . ')',
-                            ];
-                        }
-                    }
-                }
-
-                // ── Menu mobile_width checks ──────────────────────────────
-                // De trigger mag tot en met site_content_width liggen; eerder omklappen
-                // dan de header-breakpoint is een geldige keuze.
-                if ( isset( $raw['data'] ) && is_array( $raw['data'] ) ) {
-                    foreach ( $raw['data'] as $el_id => $el ) {
-                        if ( strpos( $el_id, 'menu:' ) !== 0 ) continue;
-
-                        // mobile_behavior: "1" = label and arrow (gewenst).
-                        // "0" = arrow only, "2" = label only — beide ongewenst (UX).
-                        if ( isset( $el['mobile_behavior'] ) && (string) $el['mobile_behavior'] !== '1' ) {
-                            $violations[] = [
-                                'rule'     => 'menu_mobile_behavior_not_label_and_arrow',
-                                'severity' => 'warning',
-                                'post_id'  => $post->ID,
-                                'detail'   => $title . ': ' . $el_id . ' mobile_behavior = "' . $el['mobile_behavior'] . '" (verwacht "1" = label and arrow)',
-                            ];
-                        }
-
-                        // mobile_icon_size per breakpoint: max 50px, en niet-stijgend
-                        // van default → laptops → tablets → mobiles.
-                        $size_keys = [
-                            'default' => 'mobile_icon_size',
-                            'laptops' => 'mobile_icon_size_laptops',
-                            'tablets' => 'mobile_icon_size_tablets',
-                            'mobiles' => 'mobile_icon_size_mobiles',
-                        ];
-                        $size_values = [];
-                        foreach ( $size_keys as $bp_lbl => $key ) {
-                            if ( ! isset( $el[ $key ] ) || $el[ $key ] === '' ) continue;
-                            $px = (int) preg_replace( '/[^0-9-]/', '', (string) $el[ $key ] );
-                            $size_values[ $bp_lbl ] = [ 'raw' => $el[ $key ], 'px' => $px ];
-                        }
-
-                        $too_large = [];
-                        foreach ( $size_values as $bp_lbl => $sv ) {
-                            if ( $sv['px'] > 50 ) {
-                                $too_large[] = $bp_lbl . '=' . $sv['raw'];
-                            }
-                        }
-                        if ( ! empty( $too_large ) ) {
-                            $violations[] = [
-                                'rule'     => 'menu_mobile_icon_size_too_large',
-                                'severity' => 'warning',
-                                'post_id'  => $post->ID,
-                                'detail'   => $title . ': ' . $el_id . ' mobile_icon_size > 50px op ' . implode( ', ', $too_large ),
-                            ];
-                        }
-
-                        $bp_seq    = [ 'default', 'laptops', 'tablets', 'mobiles' ];
-                        $increases = [];
-                        $prev_lbl  = null;
-                        foreach ( $bp_seq as $bp_lbl ) {
-                            if ( ! isset( $size_values[ $bp_lbl ] ) ) continue;
-                            if ( $prev_lbl !== null && $size_values[ $bp_lbl ]['px'] > $size_values[ $prev_lbl ]['px'] ) {
-                                $increases[] = $prev_lbl . ' (' . $size_values[ $prev_lbl ]['raw'] . ') → ' . $bp_lbl . ' (' . $size_values[ $bp_lbl ]['raw'] . ')';
-                            }
-                            $prev_lbl = $bp_lbl;
-                        }
-                        if ( ! empty( $increases ) ) {
-                            $seq_str = [];
-                            foreach ( $bp_seq as $bp_lbl ) {
-                                if ( isset( $size_values[ $bp_lbl ] ) ) {
-                                    $seq_str[] = $bp_lbl . '=' . $size_values[ $bp_lbl ]['raw'];
-                                }
-                            }
-                            $violations[] = [
-                                'rule'     => 'menu_mobile_icon_size_inconsistent',
-                                'severity' => 'warning',
-                                'post_id'  => $post->ID,
-                                'detail'   => $title . ': ' . $el_id . ' mobile_icon_size sequentie [' . implode( ', ', $seq_str ) . '] stijgt op: ' . implode( ', ', $increases ),
-                            ];
-                        }
-
-                        // align_edges is één schakelaar voor het hele menu-element, niet
-                        // per breakpoint instelbaar. Uit is de gangbare situatie en levert
-                        // geen melding op; aan is het vermelden waard omdat het menu dan
-                        // tegen de header-rand wordt getrokken.
-                        if ( isset( $el['align_edges'] ) && (int) $el['align_edges'] === 1 ) {
-                            $observations[] = [
-                                'rule'     => 'menu_align_edges_enabled',
-                                'severity' => 'observation',
-                                'post_id'  => $post->ID,
-                                'detail'   => $title . ': ' . $el_id . ' align_edges staat aan — het menu wordt tegen de header-rand uitgelijnd',
-                            ];
-                        }
-
-                        $mw = isset( $el['mobile_width'] ) ? (int) $el['mobile_width'] : null;
-                        if ( $mw === null ) continue;
-
-                        if ( $mw > 10000 ) {
-                            $observations[] = [
-                                'rule'     => 'menu_mobile_always',
-                                'severity' => 'observation',
-                                'post_id'  => $post->ID,
-                                'detail'   => $title . ': ' . $el_id . ' mobile_width (' . $el['mobile_width'] . ') > 10000px — always-hamburger',
-                            ];
-                        } elseif ( $content_width !== null && $mw > $content_width ) {
-                            $observations[] = [
-                                'rule'     => 'menu_mobile_exceeds_content_width',
-                                'severity' => 'observation',
-                                'post_id'  => $post->ID,
-                                'detail'   => $title . ': ' . $el_id . ' mobile_width (' . $mw . 'px) > site_content_width (' . $content_width . 'px)',
-                            ];
-                        }
-                    }
-                }
-            }
-
-            return [
-                'status'       => empty( $violations ) ? 'ok' : 'issues_found',
-                'violations'   => $violations,
-                'observations' => $observations,
-                'header_count' => count( $headers ),
-            ];
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/grid/{id}
-     * Geeft us_grid_layout JSON terug: elementen, layout en options,
-     * lege waarden gestript.
-     */
-    register_rest_route( 'aspera/v1', '/grid/(?P<id>\d+)', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            $id   = (int) $req['id'];
-            $post = get_post( $id );
-
-            if ( ! $post || $post->post_type !== 'us_grid_layout' ) {
-                return new WP_Error( 'not_found', 'us_grid_layout post niet gevonden.', [ 'status' => 404 ] );
-            }
-
-            $data = json_decode( $post->post_content, true );
-
-            if ( ! is_array( $data ) ) {
-                return new WP_Error( 'parse_error', 'Kon post_content niet als JSON parsen.', [ 'status' => 500 ] );
-            }
-
-            $elements = [];
-            if ( isset( $data['elements'] ) && is_array( $data['elements'] ) ) {
-                foreach ( $data['elements'] as $el_id => $el ) {
-                    $elements[ $el_id ] = aspera_strip_empty( $el );
-                }
-            }
-
-            return array_filter( [
-                'elements' => $elements ?: null,
-                'layout'   => $data['layout'] ?? null,
-                'options'  => isset( $data['options'] ) ? aspera_strip_empty( $data['options'] ) : null,
-            ] );
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/wpb/validate/all
-     * Valideert us_content_template en us_page_block posts op beleidsschendingen.
-     *
-     * Optionele query parameters:
-     * - post_types  kommagescheiden post types (default: us_content_template,us_page_block)
-     * - page        paginanummer (default: 1)
-     * - per_page    posts per pagina, max 100 (default: 20)
-     */
-    register_rest_route( 'aspera/v1', '/wpb/validate/all', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            $raw_types  = $req->get_param( 'post_types' );
-            $post_types = $raw_types
-                ? array_map( 'trim', explode( ',', $raw_types ) )
-                : [ 'us_content_template', 'us_page_block' ];
-
-            $page     = max( 1, (int) ( $req->get_param( 'page' ) ?? 1 ) );
-            $per_page = min( 100, max( 1, (int) ( $req->get_param( 'per_page' ) ?? 20 ) ) );
-
-            $query = new WP_Query( [
-                'post_type'      => $post_types,
-                'post_status'    => 'publish',
-                'posts_per_page' => $per_page,
-                'paged'          => $page,
-                'orderby'        => 'post_type',
-                'order'          => 'ASC',
-                'no_found_rows'  => false,
-            ] );
-
-            if ( ! $query->have_posts() ) {
-                return new WP_Error( 'not_found', 'Geen posts gevonden voor de opgegeven post types.', [ 'status' => 404 ] );
-            }
-
-            $posts              = $query->posts;
-            $all_violations     = [];
-            $total_shortcodes   = 0;
-            $posts_with_issues  = 0;
-
-            foreach ( $posts as $post ) {
-                if ( ! $post->post_content ) continue;
-
-                // Deprecated WPForms shortcode detectie
-                if ( preg_match_all( '/\[wpforms\s+[^\]]*id=["\']?(\d+)["\']?/', $post->post_content, $wpf_matches ) ) {
-                    $posts_with_issues++;
-                    foreach ( $wpf_matches[1] as $wpf_id ) {
-                        $all_violations[] = [
-                            'post_id'    => $post->ID,
-                            'post_type'  => $post->post_type,
-                            'post_title' => $post->post_title,
-                            'rule'       => 'wpforms_deprecated',
-                            'severity'   => 'warning',
-                            'snippet'    => '[wpforms id="' . $wpf_id . '"] — deprecated, vervang door us_cform',
-                        ];
-                    }
-                }
-
-                $result           = aspera_wpb_validate_post( $post );
-                $total_shortcodes += $result['shortcode_count'];
-
-                if ( ! empty( $result['violations'] ) ) {
-                    $posts_with_issues++;
-                    foreach ( $result['violations'] as $v ) {
-                        $all_violations[] = array_merge(
-                            [
-                                'post_id'    => $post->ID,
-                                'post_type'  => $post->post_type,
-                                'post_title' => $post->post_title,
-                            ],
-                            $v
-                        );
-                    }
-                }
-            }
-
-            $response = [
-                'status'             => empty( $all_violations ) ? 'ok' : 'violations_found',
-                'page'               => $page,
-                'per_page'           => $per_page,
-                'total_posts'        => (int) $query->found_posts,
-                'total_pages'        => (int) $query->max_num_pages,
-                'posts_scanned'      => count( $posts ),
-                'shortcodes_scanned' => $total_shortcodes,
-                'posts_with_issues'  => $posts_with_issues,
-                'violation_count'    => count( $all_violations ),
-            ];
-
-            if ( ! empty( $all_violations ) ) {
-                $response['violations'] = $all_violations;
-            }
-
-            return $response;
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/wpb/similar
-     * Detecteert structureel vergelijkbare templates als fuseer-kandidaten.
-     *
-     * Optionele query parameters:
-     * - post_types  kommagescheiden post types (default: us_content_template)
-     * - threshold   minimale gelijkenis 0.0–1.0 (default: 0.80)
-     * - max_posts   maximaal aantal posts voor LCS-vergelijking, max 100 (default: 50)
-     *               Bij overschrijding wordt de operatie afgebroken (status: limit_exceeded).
-     *
-     * Vergelijking op basis van genormaliseerde shortcode tag-reeks (LCS).
-     * Attribuutwaarden, ACF-slugs en condities worden genegeerd.
-     * Output gesorteerd op similarity aflopend.
-     *
-     * Let op: de rekenbelasting schaalt kwadratisch met het aantal posts
-     * (n posts = n*(n-1)/2 LCS-vergelijkingen). De max_posts limiet voorkomt
-     * dat grote sets de server overbelasten.
-     */
-    register_rest_route( 'aspera/v1', '/wpb/similar', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            $raw_types  = $req->get_param( 'post_types' );
-            $post_types = $raw_types
-                ? array_map( 'trim', explode( ',', $raw_types ) )
-                : [ 'us_content_template' ];
-
-            $threshold = (float) ( $req->get_param( 'threshold' ) ?? 0.80 );
-            $threshold = max( 0.0, min( 1.0, $threshold ) );
-
-            $max_posts = min( 100, max( 2, (int) ( $req->get_param( 'max_posts' ) ?? 50 ) ) );
-
-            $query = new WP_Query( [
-                'post_type'      => $post_types,
-                'post_status'    => 'publish',
-                'posts_per_page' => -1,
-                'orderby'        => 'ID',
-                'order'          => 'ASC',
-                'no_found_rows'  => true,
-            ] );
-
-            $posts = $query->posts;
-            $count = count( $posts );
-
-            // Circuit breaker: breek af vóór de kwadratische LCS-loops beginnen
-            if ( $count > $max_posts ) {
-                return new WP_Error( 'limit_exceeded',
-                    sprintf(
-                        'Te veel posts (%d) voor veilige vergelijking — limiet is %d. Gebruik ?max_posts=N (max 100) of beperk post_types.',
-                        $count,
-                        $max_posts
-                    ),
-                    [ 'status' => 422, 'posts_found' => $count, 'max_posts' => $max_posts ]
-                );
-            }
-
-            if ( $count < 2 ) {
-                return [
-                    'status'  => 'ok',
-                    'message' => 'Minder dan 2 posts gevonden — geen vergelijking mogelijk.',
-                    'pairs'   => [],
-                ];
-            }
-
-            // Bouw per post een tag-reeks
-            $sequences = [];
-            foreach ( $posts as $post ) {
-                $content = get_post_field( 'post_content', $post->ID, 'raw' );
-                $sequences[ $post->ID ] = [
-                    'title' => $post->post_title,
-                    'type'  => $post->post_type,
-                    'tags'  => aspera_tag_sequence( $content ),
-                ];
-            }
-
-            // Vergelijk alle paren — O(n²) LCS-berekeningen
-            $pairs = [];
-            $ids   = array_keys( $sequences );
-
-            for ( $i = 0; $i < $count - 1; $i++ ) {
-                for ( $j = $i + 1; $j < $count; $j++ ) {
-                    $id_a = $ids[$i];
-                    $id_b = $ids[$j];
-                    $sim  = aspera_sequence_similarity(
-                        $sequences[$id_a]['tags'],
-                        $sequences[$id_b]['tags']
-                    );
-
-                    if ( $sim >= $threshold ) {
-                        $pairs[] = [
-                            'similarity'  => round( $sim * 100 ),
-                            'post_a'      => [ 'id' => $id_a, 'title' => $sequences[$id_a]['title'], 'tag_count' => count( $sequences[$id_a]['tags'] ) ],
-                            'post_b'      => [ 'id' => $id_b, 'title' => $sequences[$id_b]['title'], 'tag_count' => count( $sequences[$id_b]['tags'] ) ],
-                        ];
-                    }
-                }
-            }
-
-            // Sorteer op similarity aflopend
-            usort( $pairs, fn( $a, $b ) => $b['similarity'] <=> $a['similarity'] );
-
-            return [
-                'status'          => empty( $pairs ) ? 'ok' : 'candidates_found',
-                'posts_compared'  => $count,
-                'threshold_pct'   => round( $threshold * 100 ),
-                'candidate_count' => count( $pairs ),
-                'pairs'           => $pairs,
-            ];
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/wpb/validate/{id}
-     * Controleert WPBakery shortcodes van één post op beleidsschendingen.
-     * Zie aspera_wpb_validate_post() voor de volledige regelset.
-     */
-    register_rest_route( 'aspera/v1', '/wpb/validate/(?P<id>\d+)', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            $id   = (int) $req['id'];
-            $post = get_post( $id );
-
-            if ( ! $post || ! $post->post_content ) {
-                return new WP_Error( 'not_found', 'Post niet gevonden of leeg.', [ 'status' => 404 ] );
-            }
-
-            $result = aspera_wpb_validate_post( $post );
-
-            if ( empty( $result['violations'] ) ) {
-                return [
-                    'status'             => 'ok',
-                    'post_type'          => $result['post_type'],
-                    'shortcodes_scanned' => $result['shortcode_count'],
-                ];
-            }
-
-            return [
-                'status'             => 'violations_found',
-                'post_type'          => $result['post_type'],
-                'shortcodes_scanned' => $result['shortcode_count'],
-                'violation_count'    => count( $result['violations'] ),
-                'violations'         => $result['violations'],
-            ];
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/acf/validate/slugs
-     * Valideert ACF veldsluggen site-wide op naamgevingsconventies.
-     *
-     * Context wordt bepaald uit álle locatieregels van de field group, niet uit de
-     * eerste match. Page weegt het zwaarst: een group die zowel aan pages als aan een
-     * CPT hangt volgt de _p_ conventie, omdat page op Aspera-sites het leidende post
-     * type is en CPTs een verlengstuk van het paginasysteem zijn.
-     * - page-signaal in welke OR-groep dan ook → page context   → _p_{fieldgroup}_{n} verwacht
-     * - anders options_page regel aanwezig     → option_page     → opt_{naam}_{n} verwacht
-     * - anders post_type niet page/post/etc.   → cpt context     → _cpt_{naam}_{n} verwacht
-     * - anders                                 → page context (default)
-     *
-     * Page-signalen: post_type uit $builtin_types, de paginagebonden params
-     * (page / page_type / page_template / page_parent) en een post_taxonomy waarvan
-     * de taxonomie op een builtin type geregistreerd staat. Alleen regels met
-     * operator '==' tellen mee; een '!=' regel zegt niets over de context.
-     *
-     * Gecontroleerde regels:
-     * - missing_number          : slug eindigt niet op _\d+
-     * - wrong_opt_format        : option page veld zonder opt_ prefix
-     * - wrong_cpt_format        : CPT veld zonder _cpt_ infix (enkelvoudig gebruik)
-     * - wrong_page_format       : paginaveld zonder _p_ infix (enkelvoudig gebruik)
-     * - wrong_cpt_format_multi  : CPT veld zonder _cpt_ infix, maar cross-context (slug in meerdere field groups) — observation
-     * - wrong_page_format_multi : paginaveld zonder _p_ infix, maar cross-context (slug in meerdere field groups) — observation
-     *
-     * Tab-velden worden altijd overgeslagen.
-     */
-    register_rest_route( 'aspera/v1', '/acf/validate/slugs', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            if ( ! function_exists( 'acf_get_field_groups' ) ) {
-                return new WP_Error( 'acf_missing', 'ACF is niet actief.', [ 'status' => 500 ] );
-            }
-
-            $groups         = acf_get_field_groups();
-            $issues         = [];
-            $fields_scanned = 0;
-            $groups_scanned = 0;
-
-            // Pre-scan: tel hoe vaak elke slug-naam voorkomt over alle field groups.
-            // Slugs in meer dan één field group zijn cross-context (multi-usage).
-            $slug_group_map = [];
-            foreach ( $groups as $g ) {
-                $gf = acf_get_fields( $g['key'] );
-                if ( ! $gf ) continue;
-                foreach ( $gf as $f ) {
-                    if ( ( $f['type'] ?? '' ) === 'tab' ) continue;
-                    $sn = $f['name'] ?? '';
-                    if ( $sn === '' ) continue;
-                    $slug_group_map[ $sn ][] = $g['ID'];
-                }
-            }
-            $slug_usage_count = [];
-            foreach ( $slug_group_map as $sn => $ids ) {
-                $slug_usage_count[ $sn ] = count( array_unique( $ids ) );
-            }
-
-            // Post types die geen CPT zijn — worden als page-context behandeld
-            $builtin_types = [ 'page', 'post', 'attachment', 'us_content_template',
-                               'us_page_block', 'us_header', 'us_grid_layout' ];
-
-            foreach ( $groups as $group ) {
-                $fields = acf_get_fields( $group['key'] );
-                if ( ! $fields ) continue;
-
-                $groups_scanned++;
-
-                // Detecteer context uit alle locatieregels; page gaat vóór cpt.
-                $context      = 'page'; // default
-                $context_name = '';
-                $has_page     = false;
-                $opt_value    = null;
-                $cpt_value    = null;
-
-                foreach ( (array) ( $group['location'] ?? [] ) as $or_group ) {
-                    foreach ( (array) $or_group as $rule ) {
-                        // Een '!=' regel sluit iets uit en bepaalt dus geen context.
-                        if ( ( $rule['operator'] ?? '==' ) !== '==' ) continue;
-
-                        $param = $rule['param'] ?? '';
-                        $value = (string) ( $rule['value'] ?? '' );
-
-                        if ( $param === 'options_page' ) {
-                            if ( $opt_value === null ) $opt_value = $value;
-                            continue;
-                        }
-
-                        // Paginagebonden locatieregels
-                        if ( in_array( $param, [ 'page', 'page_type', 'page_template', 'page_parent' ], true ) ) {
-                            $has_page = true;
-                            continue;
-                        }
-
-                        if ( $param === 'post_type' ) {
-                            if ( in_array( $value, $builtin_types, true ) ) {
-                                $has_page = true;
-                            } elseif ( $cpt_value === null ) {
-                                $cpt_value = $value;
-                            }
-                            continue;
-                        }
-
-                        // post_taxonomy hangt de group aan posts MÉT een term, niet aan het
-                        // term-scherm zelf. De context volgt daarom het post type waarop de
-                        // taxonomie geregistreerd staat (zelfde afleiding als de field-group
-                        // naming-check). Staat hij op meerdere types, dan telt elk type mee.
-                        if ( $param === 'post_taxonomy' ) {
-                            $tax_name = explode( ':', $value )[0];
-                            $tax_obj  = $tax_name !== '' ? get_taxonomy( $tax_name ) : false;
-                            $tax_types = ( $tax_obj && ! empty( $tax_obj->object_type ) )
-                                ? array_values( array_unique( (array) $tax_obj->object_type ) )
-                                : [];
-                            foreach ( $tax_types as $tax_type ) {
-                                if ( in_array( $tax_type, $builtin_types, true ) ) {
-                                    $has_page = true;
-                                } elseif ( $cpt_value === null ) {
-                                    $cpt_value = $tax_type;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if ( $has_page ) {
-                    $context = 'page';
-                } elseif ( $opt_value !== null ) {
-                    $context      = 'option_page';
-                    $context_name = $opt_value;
-                } elseif ( $cpt_value !== null ) {
-                    $context      = 'cpt';
-                    // Verwijder _cpt suffix voor de context_name
-                    $context_name = preg_replace( '/_cpt$/', '', $cpt_value );
-                }
-
-                foreach ( $fields as $field ) {
-                    // Tab-velden volgen geen slug-conventie
-                    if ( ( $field['type'] ?? '' ) === 'tab' ) continue;
-
-                    $slug = $field['name'] ?? '';
-                    if ( $slug === '' ) continue;
-
-                    $fields_scanned++;
-
-                    $base = [
-                        'field_group_id'    => $group['ID'],
-                        'field_group_title' => $group['title'],
-                        'group_context'     => $context,
-                        'context_name'      => $context_name,
-                        'field_slug'        => $slug,
-                        'field_type'        => $field['type'] ?? '',
-                    ];
-
-                    // Regel 1: slug moet eindigen op _\d+
-                    if ( ! preg_match( '/_\d+$/', $slug ) ) {
-                        $issues[] = $base + [
-                            'rule'   => 'missing_number',
-                            'detail' => 'Slug eindigt niet op een volgnummer (_1, _2, …)',
-                        ];
-                        continue; // Context-check zinloos zonder volgnummer
-                    }
-
-                    // Regel 2: context-specifieke infix
-                    $is_multi = ( $slug_usage_count[ $slug ] ?? 1 ) > 1;
-
-                    if ( $context === 'option_page' && ! preg_match( '/(^opt_|_opt_)/', $slug ) ) {
-                        $issues[] = $base + [
-                            'rule'   => 'wrong_opt_format',
-                            'detail' => 'Option page veld verwacht opt_ prefix of _opt_ infix — bijv. opt_socials_1 of recipient_opt_forms_1',
-                        ];
-                    } elseif ( $context === 'cpt' && ! preg_match( '/_cpt_[a-z0-9_]+_\d+$/', $slug ) ) {
-                        $rule = $is_multi ? 'wrong_cpt_format_multi' : 'wrong_cpt_format';
-                        $issues[] = $base + [
-                            'rule'   => $rule,
-                            'detail' => $is_multi
-                                ? 'Cross-context veld — slug in ' . ( $slug_usage_count[ $slug ] ?? 1 ) . ' field groups; post-type indicatie niet vereist'
-                                : 'CPT veld verwacht {naam}_cpt_{cpt}_{n} — ontbreekt _cpt_ infix',
-                        ];
-                    } elseif ( $context === 'page' && ! preg_match( '/_p_[a-z0-9_]+_\d+$/', $slug ) ) {
-                        $rule = $is_multi ? 'wrong_page_format_multi' : 'wrong_page_format';
-                        $issues[] = $base + [
-                            'rule'   => $rule,
-                            'detail' => $is_multi
-                                ? 'Cross-context veld — slug in ' . ( $slug_usage_count[ $slug ] ?? 1 ) . ' field groups; post-type indicatie niet vereist'
-                                : 'Paginaveld verwacht {naam}_p_{fieldgroup}_{n} — ontbreekt _p_ infix',
-                        ];
-                    }
-                }
-            }
-
-            $response = [
-                'status'         => empty( $issues ) ? 'ok' : 'issues_found',
-                'groups_scanned' => $groups_scanned,
-                'fields_scanned' => $fields_scanned,
-                'issue_count'    => count( $issues ),
-            ];
-
-            if ( ! empty( $issues ) ) {
-                $response['issues'] = $issues;
-            }
-
-            return $response;
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/acf/validate/locations
-     * Valideert locatieregels van ACF field groups.
-     * Detecteert verwijderde taxonomy-terms, ongeregistreerde taxonomieën,
-     * lege terms en volledig redundante field groups.
-     */
-    register_rest_route( 'aspera/v1', '/acf/validate/locations', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            $groups = get_posts( [
-                'post_type'      => 'acf-field-group',
-                'post_status'    => 'publish',
-                'posts_per_page' => -1,
-            ] );
-
-            $violations = [];
-            $orphaned_group_ids = [];
-
-            foreach ( $groups as $group ) {
-                $content = maybe_unserialize( $group->post_content );
-                if ( ! is_array( $content ) || empty( $content['location'] ) ) continue;
-
-                foreach ( $content['location'] as $rule_group ) {
-                    foreach ( $rule_group as $rule ) {
-                        if ( ( $rule['param'] ?? '' ) !== 'post_taxonomy' ) continue;
-                        if ( ( $rule['operator'] ?? '' ) !== '==' ) continue;
-
-                        $parts = explode( ':', $rule['value'] ?? '', 2 );
-                        if ( count( $parts ) !== 2 ) continue;
-
-                        $taxonomy  = $parts[0];
-                        $term_slug = $parts[1];
-
-                        if ( ! taxonomy_exists( $taxonomy ) ) {
-                            $violations[] = [
-                                'rule'     => 'orphaned_location_taxonomy',
-                                'severity' => 'error',
-                                'post_id'  => $group->ID,
-                                'detail'   => '"' . $group->post_title . '" — gekoppeld aan verwijderde taxonomy "' . $taxonomy . '"; field group is ongebruikt',
-                                'proposed_fix' => [
-                                    'fixable'   => true,
-                                    'action'    => 'delete_field_group',
-                                    'post_id'   => $group->ID,
-                                    'title'     => $group->post_title,
-                                ],
-                            ];
-                            $orphaned_group_ids[] = $group->ID;
-                            continue;
-                        }
-
-                        $term = get_term_by( 'slug', $term_slug, $taxonomy );
-                        if ( ! $term || is_wp_error( $term ) ) {
-                            $violations[] = [
-                                'rule'     => 'orphaned_location_term',
-                                'severity' => 'warning',
-                                'post_id'  => $group->ID,
-                                'detail'   => '"' . $group->post_title . '" — gekoppeld aan verwijderde term "' . $term_slug . '" in taxonomy "' . $taxonomy . '"; field group is ongebruikt',
-                                'proposed_fix' => [
-                                    'fixable'   => true,
-                                    'action'    => 'delete_field_group',
-                                    'post_id'   => $group->ID,
-                                    'title'     => $group->post_title,
-                                ],
-                            ];
-                            $orphaned_group_ids[] = $group->ID;
-                            continue;
-                        }
-
-                        if ( (int) $term->count === 0 ) {
-                            $violations[] = [
-                                'rule'     => 'empty_location_term',
-                                'severity' => 'observation',
-                                'post_id'  => $group->ID,
-                                'detail'   => '"' . $group->post_title . '" — term "' . $term_slug . '" in "' . $taxonomy . '" heeft geen gekoppelde posts',
-                            ];
-                            $orphaned_group_ids[] = $group->ID;
-                        }
-                    }
-                }
-            }
-
-            // Redundantie-check: zijn alle velden van orphaned groups gedekt door andere groups?
-            $orphaned_group_ids = array_unique( $orphaned_group_ids );
-            if ( ! empty( $orphaned_group_ids ) ) {
-                $active_group_ids = array_diff(
-                    wp_list_pluck( $groups, 'ID' ),
-                    $orphaned_group_ids
-                );
-
-                // Bouw slug-map van actieve groups
-                $active_slugs = [];
-                foreach ( $active_group_ids as $gid ) {
-                    $fields = get_posts( [
-                        'post_type'      => 'acf-field',
-                        'post_status'    => 'publish',
-                        'post_parent'    => (int) $gid,
-                        'posts_per_page' => -1,
-                    ] );
-                    foreach ( $fields as $f ) {
-                        if ( $f->post_excerpt === '' ) continue;
-                        $active_slugs[ $f->post_excerpt ] = (int) $gid;
-                    }
-                }
-
-                // Check per orphaned group
-                foreach ( $orphaned_group_ids as $oid ) {
-                    $fields = get_posts( [
-                        'post_type'      => 'acf-field',
-                        'post_status'    => 'publish',
-                        'post_parent'    => (int) $oid,
-                        'posts_per_page' => -1,
-                    ] );
-                    if ( empty( $fields ) ) continue;
-
-                    $all_covered   = true;
-                    $covered_by    = [];
-                    $orphan_slugs  = [];
-                    foreach ( $fields as $f ) {
-                        if ( $f->post_excerpt === '' ) continue;
-                        $orphan_slugs[] = $f->post_excerpt;
-                        if ( isset( $active_slugs[ $f->post_excerpt ] ) ) {
-                            $covered_by[ $active_slugs[ $f->post_excerpt ] ] = true;
-                        } else {
-                            $all_covered = false;
-                        }
-                    }
-
-                    if ( ! empty( $orphan_slugs ) ) {
-                        // Zoek de bestaande violation en voeg redundantie-info toe
-                        foreach ( $violations as &$v ) {
-                            if ( (int) ( $v['post_id'] ?? 0 ) !== (int) $oid ) continue;
-                            $v['field_count']  = count( $orphan_slugs );
-                            $v['redundant']    = $all_covered;
-                            if ( $all_covered && ! empty( $covered_by ) ) {
-                                $cover_titles = [];
-                                foreach ( array_keys( $covered_by ) as $cid ) {
-                                    $cover_titles[] = get_the_title( $cid ) . ' (ID ' . $cid . ')';
-                                }
-                                $v['covered_by'] = $cover_titles;
-                            }
-                            break;
-                        }
-                        unset( $v );
-                    }
-                }
-            }
-
-            return [
-                'status'          => empty( $violations ) ? 'ok' : 'issues_found',
-                'violations'      => $violations,
-                'groups_scanned'  => count( $groups ),
-                'orphaned_groups' => count( $orphaned_group_ids ),
-            ];
         },
     ] );
 
@@ -8496,12 +4927,10 @@ add_action( 'rest_api_init', function () {
                 'burst-pro'                              => 'Burst Pro',
                 'webp-converter-for-media'               => 'Converter for Media',
                 'disable-comments'                       => 'Disable Comments',
-                'us-core'                                => 'UpSolution Core',
                 'user-switching'                         => 'User Switching',
                 'wp-fastest-cache'                       => 'WP Fastest Cache',
                 'wp-mail-smtp'                           => 'WP Mail SMTP',
                 'wp-optimize'                            => 'WP-Optimize - Clean, Compress, Cache',
-                'js_composer'                            => 'WPBakery Page Builder',
                 'redirection'                            => 'Redirection',
                 'wpconsent-cookies-banner-privacy-suite' => 'WPConsent',
                 'wordpress-seo'                          => 'Yoast SEO',
@@ -8586,6 +5015,18 @@ add_action( 'rest_api_init', function () {
             $woo_slugs  = [ 'woocommerce', 'mollie-payments-for-woocommerce', 'woocommerce-pdf-invoices-packing-slips' ];
             $skip_slugs = array_merge( $whitelist_slugs, $woo_slugs );
 
+            // UpSolution Core en WPBakery worden op elke site vervangen: eigen melding.
+            $impreza_components = [];
+            foreach ( [ 'us-core', 'js_composer' ] as $slug ) {
+                if ( ! isset( $installed[ $slug ] ) ) continue;
+                $impreza_components[] = [
+                    'name'   => $installed[ $slug ]['name'],
+                    'slug'   => $slug,
+                    'active' => $installed[ $slug ]['active'],
+                ];
+                $skip_slugs[] = $slug;
+            }
+
             $extra = [];
             foreach ( $installed as $slug => $p ) {
                 if ( in_array( $slug, $skip_slugs, true ) ) continue;
@@ -8631,7 +5072,8 @@ add_action( 'rest_api_init', function () {
             $maintenance_active = ! empty( $installed['slim-maintenance-mode']['active'] );
 
             $response = [
-                'status'             => empty( $extra ) ? 'ok' : 'extra_plugins_found',
+                'status'             => empty( $extra ) && empty( $impreza_components ) ? 'ok' : 'extra_plugins_found',
+                'impreza_components' => $impreza_components,
                 'known_plugins'      => $known_status,
                 'extra_plugins'      => $extra,
                 'maintenance_active' => $maintenance_active,
@@ -8657,8 +5099,7 @@ add_action( 'rest_api_init', function () {
      * - meta_key     : de veldslug
      * - field_key    : de ACF field key (field_xxx) die niet meer actief is
      * - rows         : aantal rijen in wp_postmeta
-     * - in_templates : aanwezig in post_content/post_excerpt van template post types
-     * - advies       : 'verwijderen na akkoord' of 'onderzoek vereist'
+     * - advies       : 'verwijderen na akkoord'
      */
     register_rest_route( 'aspera/v1', '/meta/validate', [
         'methods'             => 'GET',
@@ -8707,34 +5148,11 @@ add_action( 'rest_api_init', function () {
             $mismatched     = [];
             $stale_refs     = [];
             $valid_count    = 0;
-            $template_types = [
-                'us_content_template', 'us_page_block',
-                'us_grid_layout',      'us_header',
-            ];
-
             $count_rows = static function ( string $key ) use ( $wpdb ): int {
                 return (int) $wpdb->get_var( $wpdb->prepare(
                     "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_key = %s",
                     $key
                 ) );
-            };
-
-            // Aanwezigheid in template post_content / post_excerpt
-            $in_templates_fn = static function ( string $key ) use ( $wpdb, $template_types ): bool {
-                foreach ( $template_types as $type ) {
-                    $like  = '%' . $wpdb->esc_like( $key ) . '%';
-                    $found = (int) $wpdb->get_var( $wpdb->prepare(
-                        "SELECT COUNT(*) FROM {$wpdb->posts}
-                         WHERE post_type   = %s
-                           AND post_status = 'publish'
-                           AND ( post_content LIKE %s OR post_excerpt LIKE %s )",
-                        $type, $like, $like
-                    ) );
-                    if ( $found > 0 ) {
-                        return true;
-                    }
-                }
-                return false;
             };
 
             foreach ( $rows as $row ) {
@@ -8750,16 +5168,12 @@ add_action( 'rest_api_init', function () {
                         continue;
                     }
 
-                    $in_templates = $in_templates_fn( $key );
                     $mismatched[] = [
                         'meta_key'      => $key,
                         'field_key'     => $field_key,
                         'expected_slug' => (string) ( $field_by_key[ $field_key ]['field_slug'] ?? '' ),
                         'rows'          => $count_rows( $key ),
-                        'in_templates'  => $in_templates,
-                        'advies'        => $in_templates
-                            ? 'onderzoek vereist, key gevonden in templates'
-                            : 'verwijderen na akkoord',
+                        'advies'        => 'verwijderen na akkoord',
                     ];
                     continue;
                 }
@@ -8780,16 +5194,11 @@ add_action( 'rest_api_init', function () {
                 // Orphaned: field_key bestaat niet meer in actieve ACF velden
                 $row_count = $count_rows( $key );
 
-                $in_templates = $in_templates_fn( $key );
-
                 $orphaned[] = [
                     'meta_key'     => $key,
                     'field_key'    => $field_key,
                     'rows'         => $row_count,
-                    'in_templates' => $in_templates,
-                    'advies'       => $in_templates
-                        ? 'onderzoek vereist — key gevonden in templates'
-                        : 'verwijderen na akkoord',
+                    'advies'       => 'verwijderen na akkoord',
                 ];
             }
 
@@ -8911,112 +5320,6 @@ add_action( 'rest_api_init', function () {
     ] );
 
     /**
-     * GET /wp-json/aspera/v1/options/config/validate
-     * Valideert ACF option page configuratie: menu_slug, position, menu_icon.
-     */
-    register_rest_route( 'aspera/v1', '/options/config/validate', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-            global $wpdb;
-
-            $violations  = [];
-            $pages       = [];
-
-            $option_pages = $wpdb->get_results(
-                "SELECT ID, post_title, post_content FROM {$wpdb->posts}
-                 WHERE post_type = 'acf-ui-options-page'
-                   AND post_status = 'publish'
-                 ORDER BY post_title"
-            );
-
-            // Expected icons per type keyword
-            $icon_map = [
-                'header'     => 'dashicons-table-row-before',
-                'footer'     => 'dashicons-table-row-after',
-                'widget'     => 'dashicons-table-col-before',
-                'formulier'  => 'dashicons-email',
-                'forms'      => 'dashicons-email',
-                'social'     => 'dashicons-share',
-                'socials'    => 'dashicons-share',
-            ];
-
-            foreach ( $option_pages as $op ) {
-                $data = maybe_unserialize( $op->post_content );
-                if ( ! is_array( $data ) ) continue;
-
-                $slug     = $data['menu_slug'] ?? '';
-                $position = $data['position'] ?? null;
-                $icon     = '';
-
-                // Extract icon from nested structure or string
-                if ( isset( $data['menu_icon'] ) ) {
-                    if ( is_array( $data['menu_icon'] ) ) {
-                        $icon = $data['menu_icon']['value'] ?? '';
-                    } else {
-                        $icon = $data['menu_icon'];
-                    }
-                }
-
-                $page_info = [
-                    'post_id'   => (int) $op->ID,
-                    'title'     => $op->post_title,
-                    'menu_slug' => $slug,
-                    'position'  => $position,
-                    'icon'      => $icon,
-                ];
-                $pages[] = $page_info;
-
-                // Check 1: menu_slug must start with opt_
-                if ( $slug && strpos( $slug, 'opt_' ) !== 0 ) {
-                    $violations[] = [
-                        'rule'     => 'wrong_option_slug',
-                        'severity' => 'warning',
-                        'post_id'  => (int) $op->ID,
-                        'detail'   => '"' . $op->post_title . '" — menu_slug "' . $slug . '" begint niet met "opt_"',
-                    ];
-                }
-
-                // Check 2: position must be 20
-                if ( $position !== null && (int) $position !== 20 ) {
-                    $violations[] = [
-                        'rule'     => 'wrong_option_position',
-                        'severity' => 'warning',
-                        'post_id'  => (int) $op->ID,
-                        'detail'   => '"' . $op->post_title . '" — position is ' . $position . ', verwacht 20',
-                    ];
-                }
-
-                // Check 3: icon must match expected per type
-                $slug_lower = strtolower( $slug );
-                foreach ( $icon_map as $keyword => $expected_icon ) {
-                    if ( strpos( $slug_lower, $keyword ) !== false ) {
-                        if ( $icon && $icon !== $expected_icon ) {
-                            $violations[] = [
-                                'rule'     => 'wrong_option_icon',
-                                'severity' => 'warning',
-                                'post_id'  => (int) $op->ID,
-                                'detail'   => '"' . $op->post_title . '" — icoon is "' . $icon . '", verwacht "' . $expected_icon . '" (type: ' . $keyword . ')',
-                            ];
-                        }
-                        break;
-                    }
-                }
-            }
-
-            return [
-                'status'     => empty( $violations ) ? 'ok' : 'issues_found',
-                'violations' => $violations,
-                'pages'      => $pages,
-                'summary'    => [
-                    'pages_checked' => count( $option_pages ),
-                    'violations'    => count( $violations ),
-                ],
-            ];
-        },
-    ] );
-
-    /**
      * GET /wp-json/aspera/v1/db/tables/validate
      * Detecteert databasetabellen van plugins die niet meer actief zijn.
      *
@@ -9047,6 +5350,9 @@ add_action( 'rest_api_init', function () {
                 'wcpdf'       => [ 'plugin' => 'PDF Invoices & Packing Slips',     'slug' => 'woocommerce-pdf-invoices-packing-slips' ],
                 'spu'         => [ 'plugin' => 'Popup by Supsystic',               'slug' => 'popup-by-supsystic' ],
                 'wppopups'    => [ 'plugin' => 'WP Popups',                        'slug' => 'wp-popups-lite' ],
+                // UpSolution: filterindex en MCP-connector (OAuth clients/codes/tokens)
+                'us_filter_'  => [ 'plugin' => 'UpSolution Core', 'slug' => 'us-core', 'installed_only' => true ],
+                'us_mcp_'     => [ 'plugin' => 'UpSolution MCP',  'slug' => 'us-core', 'installed_only' => true ],
                 // Duplicator: tabellen horen bij een actieve installatie; blijven ze achter
                 // na deactivering, dan zijn ze wél orphaned. 'slug' mag een array zijn
                 // (gratis + Pro-variant), de eerste slug is leidend voor de fix-actie.
@@ -9059,8 +5365,7 @@ add_action( 'rest_api_init', function () {
             $essentials_patterns = [
                 'aiowps_', 'burst_', 'wpmailsmtp_', 'wpo_',
                 'yoast_', 'redirection_', 'mwai_', 'tm_',
-                'actionscheduler_', 'us_filter_',
-                'us_mcp_', // UpSolution MCP-connector (OAuth clients/codes/tokens)
+                'actionscheduler_',
                 'wc_', // WooCommerce HPOS + analytics tabellen
             ];
 
@@ -9319,9 +5624,46 @@ add_action( 'rest_api_init', function () {
                 ];
             }
 
+            $impreza_posts = [];
+            foreach ( aspera_impreza_leftover_post_types() as $pt => $info ) {
+                $impreza_posts[] = $info + [
+                    'post_type'    => $pt,
+                    'proposed_fix' => [
+                        'fixable'     => true,
+                        'action'      => 'delete_impreza_leftover_posts',
+                        'post_type'   => $pt,
+                        'label'       => $info['label'],
+                        'count'       => $info['count'],
+                        'has_content' => $info['has_content'],
+                    ],
+                ];
+            }
+
+            $impreza_meta = [];
+            foreach ( aspera_impreza_leftover_option_groups() as $group => $ginfo ) {
+                $keys = aspera_impreza_leftover_meta( $group );
+                if ( empty( $keys ) ) continue;
+                $impreza_meta[] = [
+                    'group'        => $group,
+                    'label'        => $ginfo['label'],
+                    'keys'         => count( $keys ),
+                    'count'        => array_sum( $keys ),
+                    'examples'     => array_slice( array_keys( $keys ), 0, 5 ),
+                    'proposed_fix' => [
+                        'fixable' => true,
+                        'action'  => 'delete_impreza_leftover_meta',
+                        'group'   => $group,
+                        'label'   => $ginfo['label'],
+                        'count'   => array_sum( $keys ),
+                    ],
+                ];
+            }
+
             return [
-                'status'              => empty( $orphaned ) && empty( $unknown ) && empty( $orphaned_post_types ) && empty( $orphaned_options ) && empty( $orphaned_meta ) && empty( $wpo ) && empty( $impreza_leftovers ) ? 'ok' : 'issues_found',
+                'status'              => empty( $impreza_posts ) && empty( $impreza_meta ) && empty( $orphaned ) && empty( $unknown ) && empty( $orphaned_post_types ) && empty( $orphaned_options ) && empty( $orphaned_meta ) && empty( $wpo ) && empty( $impreza_leftovers ) ? 'ok' : 'issues_found',
                 'impreza_leftover_options' => $impreza_leftovers,
+                'impreza_leftover_posts'   => $impreza_posts,
+                'impreza_leftover_meta'    => $impreza_meta,
                 'orphaned_tables'     => $orphaned,
                 'unknown_tables'      => $unknown,
                 'orphaned_post_types' => $orphaned_post_types,
@@ -9335,1043 +5677,9 @@ add_action( 'rest_api_init', function () {
                     'orphaned_options'    => count( $orphaned_options ),
                     'orphaned_meta'       => count( $orphaned_meta ),
                     'impreza_leftover_options' => count( $impreza_leftovers ),
+                    'impreza_leftover_posts'   => array_sum( array_column( $impreza_posts, 'count' ) ),
+                    'impreza_leftover_meta'    => array_sum( array_column( $impreza_meta, 'count' ) ),
                     'wp_optimize'         => count( $wpo ),
-                ],
-            ];
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/forms/validate
-     * Valideert alle us_cform shortcodes op beleidsschendingen.
-     * Zoekt in alle gepubliceerde post types (geen revisies).
-     *
-     * Gecontroleerde regels:
-     * - cform_inbound_disabled (site-wide: theme option uit terwijl formulieren actief)
-     * - missing_receiver_email / hardcoded_receiver_email
-     * - missing_button_text / hardcoded_button_text / empty_button_style
-     * - missing_success_message / hardcoded_success_message
-     * - missing_email_subject
-     * - missing_email_message / missing_field_list
-     * - missing_recaptcha
-     * - missing_email_field / wrong_email_field_type
-     *
-     * Observaties (geen schending, altijd gerapporteerd):
-     * - hide_form_after_sending (aan/uit)
-     * - fields (label, type, required per veld)
-     * - missing_recommended_fields (naam, email, onderwerp, bericht)
-     */
-    register_rest_route( 'aspera/v1', '/forms/validate', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            global $wpdb;
-
-            $posts = $wpdb->get_results(
-                "SELECT ID, post_type, post_title, post_content
-                 FROM {$wpdb->posts}
-                 WHERE post_status = 'publish'
-                 AND post_type != 'revision'
-                 AND post_content LIKE '%[us_cform%'"
-            );
-
-            // ─── Site-wide: us_cform_inbound actief? ──────────────────────
-            $cform_inbound_active = post_type_exists( 'us_cform_inbound' );
-            $theme_opts           = get_option( 'usof_options_Impreza', [] );
-            $cform_inbound_option = ! empty( $theme_opts['cform_inbound_messages'] );
-
-            if ( empty( $posts ) ) {
-                return [
-                    'cform_inbound_active' => $cform_inbound_active,
-                    'forms_found'          => 0,
-                    'forms_with_issues'    => 0,
-                    'forms'                => [],
-                ];
-            }
-
-            $results = [];
-
-            foreach ( $posts as $post ) {
-
-                if ( ! preg_match( '/\[us_cform((?:"[^"]*"|\'[^\']*\'|[^\]])*)\]/', $post->post_content, $m ) ) {
-                    continue;
-                }
-
-                // ─── Attribuut parsing ──────────────────────────────────────
-                $attrs = [];
-                preg_match_all( '/(\w+)="([^"]*)"/', $m[1], $attr_matches, PREG_SET_ORDER );
-                foreach ( $attr_matches as $a ) {
-                    $attrs[ $a[1] ] = $a[2];
-                }
-
-                $violations   = [];
-                $observations = [];
-
-                // ─── Items decoderen (URL-encoded JSON) ────────────────────
-                $fields = [];
-                if ( ! empty( $attrs['items'] ) ) {
-                    $decoded = json_decode( urldecode( $attrs['items'] ), true );
-                    if ( is_array( $decoded ) ) {
-                        $fields = $decoded;
-                    }
-                }
-
-                // ─── success_message decoderen (base64 → urldecode) ────────
-                $success_decoded = '';
-                if ( ! empty( $attrs['success_message'] ) ) {
-                    $success_decoded = urldecode( base64_decode( $attrs['success_message'] ) );
-                }
-
-                // ─── email_message decoderen (base64 → urldecode) ──────────
-                $email_message_decoded = '';
-                if ( ! empty( $attrs['email_message'] ) ) {
-                    $email_message_decoded = urldecode( base64_decode( $attrs['email_message'] ) );
-                }
-
-                // ─── receiver_email ────────────────────────────────────────
-                $receiver = $attrs['receiver_email'] ?? '';
-                if ( $receiver === '' ) {
-                    $violations[] = [ 'rule' => 'missing_receiver_email', 'detail' => 'receiver_email ontbreekt' ];
-                } elseif ( ! preg_match( '/^\{\{option\/recipient_opt_/', $receiver ) ) {
-                    $violations[] = [ 'rule' => 'hardcoded_receiver_email', 'detail' => 'receiver_email is niet via option page: "' . $receiver . '"' ];
-                }
-
-                // ─── button_text ───────────────────────────────────────────
-                $button_text = $attrs['button_text'] ?? '';
-                if ( $button_text === '' ) {
-                    $violations[] = [ 'rule' => 'missing_button_text', 'detail' => 'button_text ontbreekt' ];
-                } elseif ( ! preg_match( '/^\{\{option\/bl_opt_/', $button_text ) ) {
-                    $violations[] = [ 'rule' => 'hardcoded_button_text', 'detail' => 'button_text is niet via option page: "' . $button_text . '"' ];
-                }
-
-                // ─── empty_button_style: button_style="" aanwezig ──────────
-                if ( isset( $attrs['button_style'] ) && $attrs['button_style'] === '' ) {
-                    $violations[] = [ 'rule' => 'empty_button_style', 'detail' => 'button_style="" — submit-button stijl was ingesteld maar het stijlobject bestaat niet meer in het framework' ];
-                }
-
-                // ─── success_message ───────────────────────────────────────
-                if ( empty( $attrs['success_message'] ) ) {
-                    $violations[] = [ 'rule' => 'missing_success_message', 'detail' => 'success_message ontbreekt' ];
-                } elseif ( ! preg_match( '/\{\{option\/submittext_opt_/', $success_decoded ) ) {
-                    $violations[] = [ 'rule' => 'hardcoded_success_message', 'detail' => 'success_message verwijst niet naar option page veld (gedecodeerd: "' . $success_decoded . '")' ];
-                }
-
-                // ─── email_subject ─────────────────────────────────────────
-                if ( empty( $attrs['email_subject'] ) ) {
-                    $violations[] = [ 'rule' => 'missing_email_subject', 'detail' => 'email_subject ontbreekt' ];
-                }
-
-                // ─── email_message / field_list ────────────────────────────
-                if ( empty( $attrs['email_message'] ) ) {
-                    $violations[] = [ 'rule' => 'missing_email_message', 'detail' => 'email_message ontbreekt' ];
-                } elseif ( strpos( $email_message_decoded, '[field_list]' ) === false ) {
-                    $violations[] = [ 'rule' => 'missing_field_list', 'detail' => 'email_message bevat geen [field_list] (gedecodeerd: "' . $email_message_decoded . '")' ];
-                }
-
-                // ─── Veld-level checks ─────────────────────────────────────
-                $has_recaptcha  = false;
-                $has_email_type = false;
-                $field_list     = [];
-
-                foreach ( $fields as $field ) {
-                    $type        = $field['type'] ?? '';
-                    $label       = $field['label'] ?? '';
-                    $required    = isset( $field['required'] ) && $field['required'] === '1';
-
-                    if ( $type === 'reCAPTCHA' ) {
-                        $has_recaptcha = true;
-                        $field_list[]  = [ 'label' => 'reCAPTCHA', 'type' => 'reCAPTCHA', 'required' => false ];
-                        continue;
-                    }
-
-                    if ( $type === 'email' ) {
-                        $has_email_type = true;
-                    }
-
-                    // E-mailveld met verkeerd type
-                    if ( $label !== '' && stripos( $label, 'email' ) !== false && $type !== 'email' ) {
-                        $violations[] = [ 'rule' => 'wrong_email_field_type', 'detail' => 'Veld "' . $label . '" lijkt een e-mailveld maar heeft type "' . $type . '" in plaats van "email"' ];
-                    }
-
-                    $field_list[] = [
-                        'label'    => $label ?: $type,
-                        'type'     => $type,
-                        'required' => $required,
-                    ];
-                }
-
-                if ( ! $has_recaptcha ) {
-                    $violations[] = [ 'rule' => 'missing_recaptcha', 'detail' => 'Geen reCAPTCHA veld aanwezig' ];
-                }
-
-                if ( ! $has_email_type ) {
-                    $violations[] = [ 'rule' => 'missing_email_field', 'detail' => 'Geen veld met type "email" aanwezig' ];
-                }
-
-                // ─── Option page veldwaarden ophalen en controleren ────────
-                $option_values = [];
-                foreach ( [
-                    'receiver_email' => $attrs['receiver_email'] ?? '',
-                    'button_text'    => $attrs['button_text'] ?? '',
-                    'success_message'=> $success_decoded,
-                ] as $attr_key => $ref ) {
-                    // Extraheer slug uit {{option/slug}}
-                    if ( preg_match( '/^\{\{option\/(.+?)\}\}$/', $ref, $slug_match ) ) {
-                        $slug  = $slug_match[1];
-                        $value = get_option( 'options_' . $slug, null );
-                        $option_values[ $slug ] = $value;
-                        if ( $value === null || $value === '' ) {
-                            $violations[] = [
-                                'rule'   => 'empty_option_field',
-                                'detail' => 'Option page veld "' . $slug . '" is leeg — formulier functioneert niet correct',
-                            ];
-                        }
-                    }
-                }
-
-                // ─── Observaties ───────────────────────────────────────────
-                $observations['hide_form_after_sending'] = isset( $attrs['hide_form_after_sending'] ) && $attrs['hide_form_after_sending'] === '1';
-                $observations['option_values']           = $option_values;
-                $observations['fields']                  = $field_list;
-
-                // Aanbevolen velden (contactformulier minimum)
-                $labels_lower        = array_map( 'strtolower', array_column( $field_list, 'label' ) );
-                $recommended         = [
-                    'naam'      => [ 'naam', 'voornaam', 'name' ],
-                    'email'     => [ 'email', 'emailadres' ],
-                    'onderwerp' => [ 'onderwerp', 'subject' ],
-                    'bericht'   => [ 'bericht', 'message', 'tekst' ],
-                ];
-                $missing_recommended = [];
-                foreach ( $recommended as $key => $patterns ) {
-                    $found = false;
-                    foreach ( $patterns as $p ) {
-                        foreach ( $labels_lower as $l ) {
-                            if ( strpos( $l, $p ) !== false ) {
-                                $found = true;
-                                break 2;
-                            }
-                        }
-                    }
-                    if ( ! $found ) {
-                        $missing_recommended[] = $key;
-                    }
-                }
-                if ( ! empty( $missing_recommended ) ) {
-                    $observations['missing_recommended_fields'] = $missing_recommended;
-                }
-
-                $results[] = [
-                    'post_id'      => (int) $post->ID,
-                    'post_type'    => $post->post_type,
-                    'post_title'   => $post->post_title,
-                    'status'       => empty( $violations ) ? 'ok' : 'violations_found',
-                    'violations'   => $violations,
-                    'observations' => $observations,
-                ];
-            }
-
-            // ─── WPForms detectie (site-wide, alle post types) ─────────────
-            $wpforms_posts = $wpdb->get_results(
-                "SELECT ID, post_type, post_title
-                 FROM {$wpdb->posts}
-                 WHERE post_status = 'publish'
-                 AND post_type != 'revision'
-                 AND post_content LIKE '%[wpforms%'"
-            );
-
-            $wpforms_detected = [];
-            foreach ( $wpforms_posts as $wp ) {
-                $wpforms_detected[] = [
-                    'post_id'    => (int) $wp->ID,
-                    'post_type'  => $wp->post_type,
-                    'post_title' => $wp->post_title,
-                    'notice'     => 'deprecated: vervang [wpforms] door us_cform (framework formuliersysteem)',
-                ];
-            }
-
-            // WPForms in custom fields (postmeta)
-            $wpforms_meta = $wpdb->get_results(
-                "SELECT DISTINCT p.ID, p.post_type, p.post_title
-                 FROM {$wpdb->postmeta} pm
-                 JOIN {$wpdb->posts} p ON p.ID = pm.post_id
-                 WHERE pm.meta_value LIKE '%[wpforms%'
-                 AND p.post_status = 'publish'
-                 AND p.post_type != 'revision'"
-            );
-            foreach ( $wpforms_meta as $wp ) {
-                $already = array_filter( $wpforms_detected, fn( $r ) => $r['post_id'] === (int) $wp->ID );
-                if ( empty( $already ) ) {
-                    $wpforms_detected[] = [
-                        'post_id'    => (int) $wp->ID,
-                        'post_type'  => $wp->post_type,
-                        'post_title' => $wp->post_title,
-                        'notice'     => 'deprecated (custom field): vervang [wpforms] door us_cform (framework formuliersysteem)',
-                    ];
-                }
-            }
-
-            // ─── Site-wide violation: inbound messages uitgeschakeld ──────
-            $site_violations = [];
-            if ( count( $results ) > 0 && ! $cform_inbound_option ) {
-                $site_violations[] = [
-                    'rule'   => 'cform_inbound_disabled',
-                    'detail' => 'cform_inbound_messages staat op 0 in usof_options_Impreza terwijl er ' . count( $results ) . ' actieve formulieren zijn — inzendingen worden niet opgeslagen in de database',
-                ];
-            }
-
-            return [
-                'cform_inbound_active' => $cform_inbound_active,
-                'cform_inbound_option' => $cform_inbound_option,
-                'site_violations'      => $site_violations,
-                'forms_found'          => count( $results ),
-                'forms_with_issues'    => count( array_filter( $results, fn( $r ) => $r['status'] !== 'ok' ) ),
-                'forms'                => $results,
-                'wpforms_detected'     => $wpforms_detected,
-            ];
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/grid/validate
-     * Valideert alle us_grid_layout en us_header posts op configuratiefouten.
-     *
-     * Gecontroleerde regels:
-     * - empty_style_attr         — style="" of *_style="" op elementen (stijlobject verwijderd)
-     * - hardcoded_label          — label bevat hardcoded tekst zonder ACF-veldverwijzing
-     * - hardcoded_image          — img= bevat hardcoded numeriek media-ID
-     * - hardcoded_link           — link= bevat hardcoded URL (btn:*)
-     * - missing_hide_empty       — post_custom_field:* waarbij hide_empty niet 1 is
-     * - missing_color_link       — post_custom_field:* waarbij color_link niet 0 is
-     * - missing_hide_with_empty_link — btn:* of text:* met link waarbij hide_with_empty_link niet 1 is
-     * - css_forbidden            — css property aanwezig op een element (custom inline CSS)
-     * - wrong_option_syntax      — {{option: in plaats van {{option/ in een elementwaarde
-     * - missing_acf_link         — btn:* label verwijst naar {{bl_...}} maar link is geen custom_field
-     * - wrong_link_field_prefix  — btn:* link verwijst naar opt_ veld zonder option/ prefix
-     * - image_lazy_loading_enabled    — image:* (us_header) disable_lazy_loading != 1
-     * - image_missing_homepage_link   — image:* (us_header) link is niet {"type":"homepage"}
-     * - image_has_ratio               — image:* (us_header) has_ratio = 1
-     * - image_has_style               — image:* (us_header) style is niet leeg
-     * - image_wrong_size              — image:* (us_header + us_grid_layout) size is niet "full", ontbreekt of is leeg
-     * - hardcoded_border_radius       — default.options.border_radius (us_grid_layout) is een hardcoded lengte
-     */
-    register_rest_route( 'aspera/v1', '/grid/validate', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            global $wpdb;
-            $post_ids = $wpdb->get_col(
-                "SELECT ID FROM {$wpdb->posts}
-                 WHERE post_type IN ('us_grid_layout','us_header')
-                 AND post_status = 'publish'"
-            );
-
-            $results = [];
-
-            foreach ( $post_ids as $post_id ) {
-                $post    = get_post( (int) $post_id );
-                $data    = json_decode( $post->post_content, true );
-
-                if ( ! is_array( $data ) || empty( $data['data'] ) ) continue;
-
-                $violations = [];
-
-                foreach ( $data['data'] as $element_key => $element ) {
-                    if ( ! is_array( $element ) ) continue;
-
-                    $element_type = (string) strstr( $element_key, ':', true );
-
-                    // ─── empty_style_attr ─────────────────────────────────────
-                    // Uitzondering: image:* en img:* — style="" is toegestaan
-                    if ( ! in_array( $element_type, [ 'image', 'img' ], true ) ) {
-                        foreach ( $element as $attr_key => $attr_val ) {
-                            if ( ( $attr_key === 'style' || substr( $attr_key, -6 ) === '_style' )
-                                 && $attr_val === ''
-                                 && ! in_array( $attr_key, ASPERA_EMPTY_STYLE_ATTR_EXCEPTIONS['attributes'], true ) ) {
-                                $violations[] = [
-                                    'element' => $element_key,
-                                    'rule'    => 'empty_style_attr',
-                                    'detail'  => $attr_key . '="" — stijl was ingesteld maar het stijlobject bestaat niet meer in het framework',
-                                ];
-                            }
-                        }
-                    }
-
-                    // ─── css_forbidden / design_css_forbidden / animate_detected (css-object) ──
-                    // element.css kan zijn:
-                    //  - leeg string ""
-                    //  - legacy string (oude format)
-                    //  - object { breakpoint: { property: value } } (Design-tab, nieuw format)
-                    // Beleid:
-                    //  - aspect-ratio: toegestaan (Impreza heeft de control hierheen verplaatst)
-                    //  - animation-*: doorgeven aan animate_detected (severity observation)
-                    //  - alle overige properties: design_css_forbidden (severity error)
-                    $element_css = $element['css'] ?? null;
-
-                    // css kan als URL-encoded JSON-string opgeslagen zijn (Design-tab formaat);
-                    // decode eerst zodat we een modern object niet als legacy string flaggen.
-                    if ( is_string( $element_css ) && $element_css !== '' ) {
-                        $decoded = json_decode( urldecode( $element_css ), true );
-                        if ( is_array( $decoded ) ) {
-                            $element_css = $decoded;
-                        }
-                    }
-
-                    if ( is_string( $element_css ) && $element_css !== '' ) {
-                        $violations[] = [
-                            'element' => $element_key,
-                            'rule'    => 'css_forbidden',
-                            'detail'  => 'css property aanwezig (legacy string) — custom inline CSS buiten het framework-stijlsysteem',
-                        ];
-                    } elseif ( is_array( $element_css ) && ! empty( $element_css ) ) {
-                        $design_props = [];
-                        $anim_props   = [];
-
-                        foreach ( $element_css as $bp => $bp_props ) {
-                            if ( ! is_array( $bp_props ) ) continue;
-                            foreach ( $bp_props as $prop => $val ) {
-                                if ( $prop === 'aspect-ratio' ) {
-                                    continue; // toegestaan
-                                }
-                                if ( strpos( (string) $prop, 'animation' ) === 0 ) {
-                                    $anim_props[] = $bp . '.' . $prop;
-                                    continue;
-                                }
-                                $design_props[] = $bp . '.' . $prop;
-                            }
-                        }
-
-                        if ( ! empty( $design_props ) ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'design_css_forbidden',
-                                'detail'  => 'Design-tab CSS overrides: ' . implode( ', ', $design_props ),
-                            ];
-                        }
-                        if ( ! empty( $anim_props ) ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'animate_detected',
-                                'detail'  => 'animation-properties in Design-tab: ' . implode( ', ', $anim_props ),
-                            ];
-                        }
-                    }
-
-                    // ─── wrong_option_syntax ─────────────────────────────────
-                    foreach ( $element as $attr_key => $attr_val ) {
-                        if ( is_string( $attr_val ) && strpos( $attr_val, '{{option:' ) !== false ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'wrong_option_syntax',
-                                'detail'  => $attr_key . ' bevat {{option:...}} — gebruik {{option/...}}',
-                            ];
-                        }
-                    }
-
-                    // ─── hardcoded_label ──────────────────────────────────────
-                    $label = $element['label'] ?? null;
-                    if ( $label !== null && $label !== ''
-                         && preg_match( '/[a-zA-Z]/', $label )
-                         && strpos( $label, '{{' ) === false ) {
-                        $violations[] = [
-                            'element' => $element_key,
-                            'rule'    => 'hardcoded_label',
-                            'detail'  => 'label="' . $label . '" — hardcoded tekst; gebruik een ACF-veldverwijzing',
-                        ];
-                    }
-
-                    // ─── hardcoded_image ──────────────────────────────────────
-                    if ( in_array( $element_type, [ 'image', 'img' ], true ) ) {
-                        $img = $element['img'] ?? null;
-                        if ( $img !== null && $img !== '' && ctype_digit( (string) $img ) ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'hardcoded_image',
-                                'detail'  => 'img=' . $img . ' — hardcoded media-ID; gebruik een ACF-veldverwijzing',
-                            ];
-                        }
-                    }
-
-                    // ─── image:* header-logo validatie (us_header only) ──────
-                    if ( $element_type === 'image' && $post->post_type === 'us_header' ) {
-
-                        // image_lazy_loading_enabled — disable_lazy_loading moet 1 zijn
-                        if ( ( $element['disable_lazy_loading'] ?? 0 ) != 1 ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'image_lazy_loading_enabled',
-                                'detail'  => 'disable_lazy_loading is niet ingesteld — logo staat boven de fold en moet direct laden',
-                            ];
-                        }
-
-                        // image_missing_homepage_link — link moet {"type":"homepage"} zijn
-                        $img_link_raw  = $element['link'] ?? null;
-                        $img_link_data = is_string( $img_link_raw ) ? json_decode( urldecode( $img_link_raw ), true ) : null;
-                        if ( ! is_array( $img_link_data ) || ( $img_link_data['type'] ?? '' ) !== 'homepage' ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'image_missing_homepage_link',
-                                'detail'  => 'link is niet ingesteld op homepage — logo moet altijd naar de homepage linken',
-                            ];
-                        }
-
-                        // image_has_ratio — has_ratio moet 0 zijn
-                        if ( ( $element['has_ratio'] ?? 0 ) == 1 ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'image_has_ratio',
-                                'detail'  => 'has_ratio=1 — aspect ratio is verboden op een header-logo',
-                            ];
-                        }
-
-                        // image_has_style — style moet leeg of afwezig zijn
-                        if ( isset( $element['style'] ) && $element['style'] !== '' ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'image_has_style',
-                                'detail'  => 'style="' . $element['style'] . '" — image style is verboden op een header-logo',
-                            ];
-                        }
-
-                    }
-
-                    // ─── image_wrong_size (us_header + us_grid_layout) ───────
-                    // "full" is de enige toegestane waarde. Afgeleide us_*-formaten
-                    // verwijzen naar theme-registraties die na het opschonen van de
-                    // Additional Image Sizes niet meer bestaan (zie image_sizes_registered);
-                    // de verwijzing is dan dood en de afbeelding toont afwijkend.
-                    if ( $element_type === 'image' ) {
-                        $img_size = $element['size'] ?? null;
-                        if ( $img_size === null || $img_size === '' ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'image_wrong_size',
-                                'detail'  => 'size ontbreekt of is leeg — enige toegestane waarde is "full"',
-                            ];
-                        } elseif ( $img_size !== 'full' ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'image_wrong_size',
-                                'detail'  => 'size="' . $img_size . '" — enige toegestane waarde is "full"'
-                                             . ( strpos( (string) $img_size, 'us_' ) === 0
-                                                 ? '; verwijst naar een theme-registratie die na het opschonen van Additional Image Sizes niet meer bestaat'
-                                                 : '' ),
-                            ];
-                        }
-                    }
-
-                    // ─── btn checks ──────────────────────────────────────────
-                    if ( $element_type === 'btn' ) {
-                        $link_raw  = $element['link'] ?? null;
-                        $link_data = ( $link_raw !== null )
-                            ? json_decode( urldecode( (string) $link_raw ), true )
-                            : null;
-
-                        // ─── hardcoded_link ───────────────────────────────────
-                        if ( is_array( $link_data )
-                             && ( ! isset( $link_data['type'] ) || $link_data['type'] !== 'custom_field' )
-                             && ! empty( $link_data['url'] ) ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'hardcoded_link',
-                                'detail'  => 'link bevat hardcoded URL "' . $link_data['url'] . '" — gebruik een ACF custom_field verwijzing',
-                            ];
-                        }
-
-                        // ─── missing_acf_link ────────────────────────────────
-                        $btn_label = $element['label'] ?? '';
-                        if ( preg_match( '/\{\{bl_[\w_]+\}\}/', $btn_label ) ) {
-                            if ( ! is_array( $link_data ) || ! isset( $link_data['type'] ) || $link_data['type'] !== 'custom_field' || empty( $link_data['custom_field'] ) ) {
-                                $violations[] = [
-                                    'element' => $element_key,
-                                    'rule'    => 'missing_acf_link',
-                                    'detail'  => 'label verwijst naar ACF bl_-veld maar link heeft geen custom_field verwijzing',
-                                ];
-                            }
-                        }
-
-                        // ─── wrong_link_field_prefix ─────────────────────────
-                        if ( is_array( $link_data )
-                             && isset( $link_data['type'] ) && $link_data['type'] === 'custom_field'
-                             && ! empty( $link_data['custom_field'] )
-                             && preg_match( '/^opt_/', $link_data['custom_field'] ) ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'wrong_link_field_prefix',
-                                'detail'  => 'link verwijst naar "' . $link_data['custom_field'] . '" zonder option/ prefix — gebruik "option/' . $link_data['custom_field'] . '"',
-                            ];
-                        }
-
-                        // ─── missing_hide_with_empty_link (btn) ──────────────
-                        $has_link = is_array( $link_data ) && (
-                            ( ! empty( $link_data['type'] ) && $link_data['type'] !== 'url' ) ||
-                            ! empty( $link_data['url'] )
-                        );
-                        if ( $has_link && ( $element['hide_with_empty_link'] ?? 0 ) != 1 ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'missing_hide_with_empty_link',
-                                'detail'  => 'hide_with_empty_link is niet ingeschakeld — element blijft zichtbaar wanneer de link leeg is',
-                            ];
-                        }
-                    }
-
-                    // ─── missing_hide_empty / missing_color_link (post_custom_field) ──
-                    // Let op: geen proposed_fix hier. set_grid_attribute (v2.7.0) is teruggedraaid
-                    // in v2.7.1 — corrumpeerde vwrapper:1.link op post 375 (lpfwestland.nl) bij
-                    // een enkele aanroep, oorzaak nog niet vastgesteld. Niet opnieuw toevoegen
-                    // zonder eerst de root cause te begrijpen.
-                    if ( $element_type === 'post_custom_field' ) {
-                        if ( ( $element['hide_empty'] ?? 1 ) != 1 ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'missing_hide_empty',
-                                'detail'  => 'hide_empty is niet ingeschakeld — lege veldwaarden worden zichtbaar weergegeven',
-                            ];
-                        }
-                        if ( ( $element['color_link'] ?? 0 ) != 0 && aspera_acf_field_type( $element['key'] ?? '' ) !== 'image' ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'missing_color_link',
-                                'detail'  => 'color_link staat aan — veldinhoud erft linkkleuren onnodig',
-                            ];
-                        }
-                    }
-
-                    // ─── missing_hide_with_empty_link (text) ─────────────────────────
-                    if ( $element_type === 'text' ) {
-                        $text_link_raw  = $element['link'] ?? null;
-                        $text_link_data = is_string( $text_link_raw ) ? json_decode( urldecode( $text_link_raw ), true ) : null;
-                        $has_link       = is_array( $text_link_data ) && (
-                            ( ! empty( $text_link_data['type'] ) && $text_link_data['type'] !== 'url' ) ||
-                            ! empty( $text_link_data['url'] )
-                        );
-                        if ( $has_link && ( $element['hide_with_empty_link'] ?? 0 ) != 1 ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'missing_hide_with_empty_link',
-                                'detail'  => 'hide_with_empty_link is niet ingeschakeld — element blijft zichtbaar wanneer de link leeg is',
-                            ];
-                        }
-                    }
-
-                    // ─── hardcoded_element_text (text) ──────────────────────
-                    // Een text:* element met vaste inhoud is niet vanuit het
-                    // dashboard te beheren; headercontact, openingstijden en labels
-                    // horen uit een ACF-veld te komen. Dit is de enige plek waar een
-                    // `text`-property voorkomt: us-core kent geen shortcode met een
-                    // text-parameter, daar staat vaste tekst tussen de tags.
-                    // Geen fix-button: welk veld de waarde krijgt en waar die waarde
-                    // heen verhuist is een menselijke afweging, en grid-elementen staan
-                    // sinds v2.7.1 sowieso niet meer open voor set_grid_attribute.
-                    if ( $element_type === 'text' ) {
-                        $el_text = $element['text'] ?? null;
-                        if ( $el_text !== null && $el_text !== ''
-                             && preg_match( '/[a-zA-Z0-9]/', (string) $el_text )
-                             && strpos( (string) $el_text, '{{' ) === false ) {
-                            $violations[] = [
-                                'element' => $element_key,
-                                'rule'    => 'hardcoded_element_text',
-                                'detail'  => 'text="' . $el_text . '" — hardcoded tekst; gebruik een ACF-veldverwijzing',
-                            ];
-                        }
-                    }
-
-                    // ─── animate_detected: appear animatie (universeel) ──────────
-                    $el_animate = $element['animate'] ?? null;
-                    if ( $el_animate !== null && $el_animate !== '' ) {
-                        $violations[] = [
-                            'element' => $element_key,
-                            'rule'    => 'animate_detected',
-                            'detail'  => 'animate="' . $el_animate . '" — appear animatie aanwezig',
-                        ];
-                    }
-
-                    // ─── responsive_hide_detected: verborgen op breakpoint (universeel) ──
-                    $el_hide_bps = [];
-                    foreach ( [ 'default', 'laptops', 'tablets', 'mobiles' ] as $bp ) {
-                        if ( isset( $element['hide_on_' . $bp] ) && $element['hide_on_' . $bp] == 1 ) {
-                            $el_hide_bps[] = $bp;
-                        }
-                    }
-                    if ( ! empty( $el_hide_bps ) ) {
-                        $violations[] = [
-                            'element' => $element_key,
-                            'rule'    => 'responsive_hide_detected',
-                            'detail'  => 'verborgen op: ' . implode( ', ', $el_hide_bps ),
-                        ];
-                    }
-                }
-
-                // ─── hardcoded_border_radius (us_grid_layout, default.options) ──
-                // Post layouts moeten de site-brede radius-variabele erven; een
-                // hardcoded lengte loopt uit de pas zodra de thema-waarde wijzigt.
-                if ( $post->post_type === 'us_grid_layout' ) {
-                    $radius = (string) ( $data['default']['options']['border_radius'] ?? '' );
-                    if ( $radius !== '' && (float) $radius != 0
-                         && $radius !== 'var(--site-border-radius)' ) {
-                        $violations[] = [
-                            'element' => 'default.options',
-                            'rule'    => 'hardcoded_border_radius',
-                            'detail'  => 'border_radius="' . $radius . '" — hardcoded waarde; gebruik var(--site-border-radius)',
-                        ];
-                    }
-                }
-
-                $results[] = [
-                    'post_id'    => (int) $post_id,
-                    'post_type'  => $post->post_type,
-                    'post_title' => $post->post_title,
-                    'status'     => empty( $violations ) ? 'ok' : 'issues',
-                    'violations' => $violations,
-                ];
-            }
-
-            return [
-                'grids_found'       => count( $post_ids ),
-                'grids_with_issues' => count( array_filter( $results, fn( $r ) => $r['status'] !== 'ok' ) ),
-                'grids'             => $results,
-            ];
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/colors/validate
-     * Scant alle Impreza post types en het actieve child theme op deprecated kleurwaarden.
-     *
-     * Scope:
-     * - us_content_template, us_page_block : WPBakery shortcode kleurattributen
-     * - us_header, us_grid_layout          : JSON keys die 'color' bevatten +
-     *                                        element css-objecten (background-color etc.) +
-     *                                        default.options.color_* tegel-instellingen
-     * - Actief child theme custom.css + style.css : var(--color-*) referenties
-     *
-     * Regels (severity: error):
-     * - deprecated_hex_var    : _bd795c — hex-code als CSS var-naam
-     * - deprecated_custom_var : _cc1 / _rood — onbekende custom var
-     * - hardcoded_hex_color   : #613912 — hardcoded hex (niet #fff/#000)
-     * - deprecated_theme_var  : var(--color-ffffff) in custom.css
-     * - unknown_theme_var     : var(--color-mijnkleur) — niet-Impreza var in CSS
-     *
-     * Regels (severity: observation):
-     * - rgba_color : rgba(0,0,0,0.1) — native CSS kleur, mogelijk vervangbaar
-     */
-    register_rest_route( 'aspera/v1', '/colors/validate', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            global $wpdb;
-
-            $all_violations = [];
-            $observations   = [];
-            $scheme         = aspera_get_color_scheme();
-            $whitelist      = $scheme['whitelist'];
-            $hex_map        = $scheme['hex_map'];
-
-            // ─── 1. WPBakery shortcodes: us_content_template, us_page_block, page + ACF CPTs ──
-            $acf_cpt_slugs = [];
-            foreach ( get_posts( [ 'post_type' => 'acf-post-type', 'post_status' => 'publish', 'posts_per_page' => -1, 'fields' => 'ids' ] ) as $acf_id ) {
-                $cfg = maybe_unserialize( get_post_field( 'post_content', $acf_id ) );
-                if ( is_array( $cfg ) && ! empty( $cfg['post_type'] ) ) {
-                    $acf_cpt_slugs[] = $cfg['post_type'];
-                }
-            }
-            $scan_types   = array_unique( array_merge( [ 'us_content_template', 'us_page_block', 'page' ], $acf_cpt_slugs ) );
-            $placeholders = implode( ',', array_fill( 0, count( $scan_types ), '%s' ) );
-            $shortcode_posts = $wpdb->get_results(
-                $wpdb->prepare(
-                    "SELECT ID, post_title, post_type, post_content
-                     FROM {$wpdb->posts}
-                     WHERE post_type IN ($placeholders)
-                     AND post_status = 'publish'
-                     AND post_content LIKE %s",
-                    array_merge( $scan_types, [ '%_color="%' ] )
-                )
-            );
-
-            foreach ( $shortcode_posts as $post ) {
-                // Kleurattributen: naam is 'color' of eindigt op '_color'
-                // color_scheme, color_link etc. vallen hier buiten door de regex
-                preg_match_all( '/\b(\w+_color|color)="([^"]*)"/', $post->post_content, $matches, PREG_SET_ORDER );
-
-                foreach ( $matches as $m ) {
-                    $attr_name = $m[1];
-                    $value     = $m[2];
-                    $issue     = aspera_validate_color_value( $value, $attr_name, $whitelist, $hex_map );
-                    if ( $issue === null ) continue;
-
-                    $entry = [
-                        'post_id'    => (int) $post->ID,
-                        'post_type'  => $post->post_type,
-                        'post_title' => $post->post_title,
-                        'source'     => 'shortcode',
-                        'attribute'  => $attr_name,
-                        'value'      => $value,
-                        'rule'       => $issue['rule'],
-                        'detail'     => $issue['detail'],
-                        'severity'   => $issue['severity'],
-                    ];
-                    if ( isset( $issue['suggestion'] ) ) {
-                        $entry['suggestion'] = $issue['suggestion'];
-                    }
-
-                    if ( $issue['severity'] === 'observation' ) {
-                        $observations[] = $entry;
-                    } else {
-                        $all_violations[] = $entry;
-                    }
-                }
-            }
-
-            // ─── 2. JSON post types: us_header + us_grid_layout ──────────────
-            // Twee scanners per post:
-            // a) aspera_find_color_violations_in_json  — recursief, alle keys met 'color' in naam
-            // b) aspera_scan_grid_extended_colors      — element css-objecten (URL-encoded) + default.options.color_*
-            $json_posts = get_posts( [
-                'post_type'      => [ 'us_header', 'us_grid_layout' ],
-                'post_status'    => 'publish',
-                'posts_per_page' => -1,
-            ] );
-
-            foreach ( $json_posts as $post ) {
-                $data = json_decode( $post->post_content, true );
-                if ( ! is_array( $data ) ) continue;
-                aspera_find_color_violations_in_json( $data, $post, $all_violations, $observations, $whitelist, $hex_map );
-                aspera_scan_grid_extended_colors( $data, $post, $all_violations, $observations, $whitelist, $hex_map );
-            }
-
-            // ─── 3. Theme opties: usof_options_Impreza (recursief) ───────────
-            $theme_opts = get_option( 'usof_options_Impreza', [] );
-            if ( is_array( $theme_opts ) ) {
-                $scan_theme_value = function ( string $key, string $val ) use ( &$all_violations, &$observations, $whitelist, $hex_map ): void {
-                    $is_color_key = ( $key === 'color' || str_starts_with( $key, 'color_' ) || str_ends_with( $key, '_color' ) || str_ends_with( $key, '_bg' ) || str_ends_with( $key, '_text' ) );
-                    if ( ! $is_color_key || $val === '' ) return;
-                    $issue = aspera_validate_color_value( $val, $key, $whitelist, $hex_map );
-                    if ( $issue === null ) return;
-                    // Brondefinities van CSS vars mogen hardcoded hex bevatten.
-                    // Alleen deprecated _cc* vars zijn een probleem.
-                    if ( ! in_array( $issue['rule'], [ 'deprecated_hex_var', 'deprecated_custom_var' ], true ) ) return;
-                    $entry = [
-                        'post_id'    => 0,
-                        'post_type'  => 'theme_options',
-                        'post_title' => 'Theme Options',
-                        'source'     => 'theme_options',
-                        'attribute'  => $key,
-                        'value'      => $val,
-                        'rule'       => $issue['rule'],
-                        'detail'     => $issue['detail'],
-                        'severity'   => $issue['severity'],
-                    ];
-                    if ( $issue['severity'] === 'observation' ) {
-                        $observations[] = $entry;
-                    } else {
-                        $all_violations[] = $entry;
-                    }
-                };
-                // Recursief lopen vangt ook geneste arrays (input_fields, buttons, etc.)
-                $walk_theme = function ( array $arr ) use ( &$walk_theme, $scan_theme_value ): void {
-                    foreach ( $arr as $k => $v ) {
-                        if ( is_string( $v ) ) {
-                            $scan_theme_value( (string) $k, $v );
-                        } elseif ( is_array( $v ) ) {
-                            $walk_theme( $v );
-                        }
-                    }
-                };
-                $walk_theme( $theme_opts );
-            }
-
-            // ─── 4. Child theme CSS: custom.css + style.css ──────────────────
-            $theme_dir        = get_stylesheet_directory();
-            $theme_violations = [];
-
-            foreach ( [ 'custom.css', 'style.css' ] as $css_file ) {
-                $css_path = $theme_dir . '/' . $css_file;
-                if ( ! file_exists( $css_path ) ) continue;
-
-                $lines = explode( "\n", aspera_read_css_cached( $css_path ) );
-
-                foreach ( $lines as $line_idx => $line ) {
-                    // ── var(--color-*) referenties ────────────────────────────
-                    preg_match_all( '/var\(--color-([a-zA-Z0-9_-]+)\)/', $line, $css_m );
-
-                    // Custom global color slugs (zonder leading _) als geldige CSS vars
-                    $custom_color_slugs = [];
-                    $cc_option = get_option( 'usof_options_Impreza', [] );
-                    if ( ! empty( $cc_option['custom_colors'] ) && is_array( $cc_option['custom_colors'] ) ) {
-                        foreach ( $cc_option['custom_colors'] as $cc ) {
-                            if ( ! empty( $cc['slug'] ) ) {
-                                $custom_color_slugs[] = ltrim( $cc['slug'], '_' );
-                            }
-                        }
-                    }
-
-                    foreach ( $css_m[1] as $var_raw ) {
-                        // Hyphens → underscores voor whitelist-vergelijking
-                        $var_name = str_replace( '-', '_', $var_raw );
-                        if ( in_array( $var_name, $whitelist, true ) ) continue;
-                        if ( in_array( $var_name, aspera_impreza_extra_vars(), true ) ) continue;
-                        if ( in_array( $var_raw, $custom_color_slugs, true ) ) continue;
-
-                        // Hex als var-naam vs. onbekende custom var
-                        $rule = preg_match( '/^[0-9a-fA-F]{3,8}$/', $var_raw )
-                            ? 'deprecated_theme_var'
-                            : 'unknown_theme_var';
-
-                        $theme_violations[] = [
-                            'source'   => $css_file,
-                            'line'     => $line_idx + 1,
-                            'var'      => 'var(--color-' . $var_raw . ')',
-                            'rule'     => $rule,
-                            'detail'   => $css_file . ' regel ' . ( $line_idx + 1 ) . ': var(--color-' . $var_raw . ') is geen geldige framework CSS var',
-                            'severity' => 'error',
-                        ];
-                    }
-
-                    // ── Hardcoded hex in CSS-properties ──────────────────────
-                    preg_match_all( '/:\s*(#[0-9a-fA-F]{3,8})\b/', $line, $hex_m );
-
-                    foreach ( $hex_m[1] as $hex_raw ) {
-                        if ( in_array( strtolower( $hex_raw ), [ '#fff', '#ffffff', '#000', '#000000' ], true ) ) continue;
-
-                        $hex_key     = strtolower( $hex_raw );
-                        $suggestions = isset( $hex_map[ $hex_key ] ) ? array_map( fn( $n ) => '_' . $n, $hex_map[ $hex_key ] ) : [];
-
-                        $entry = [
-                            'source'   => $css_file,
-                            'line'     => $line_idx + 1,
-                            'var'      => $hex_raw,
-                            'rule'     => 'hardcoded_hex_color',
-                            'detail'   => $css_file . ' regel ' . ( $line_idx + 1 ) . ': hardcoded hex ' . $hex_raw . '; gebruik een framework CSS var',
-                            'severity' => 'error',
-                        ];
-                        if ( ! empty( $suggestions ) ) {
-                            $entry['suggestion'] = implode( ' / ', $suggestions );
-                        }
-                        $theme_violations[] = $entry;
-                    }
-                }
-            }
-
-            $error_count = count( $all_violations )
-                + count( array_filter( $theme_violations, fn( $t ) => $t['severity'] === 'error' ) );
-
-            return [
-                'status'            => $error_count === 0 ? 'ok' : 'violations_found',
-                'violation_count'   => $error_count,
-                'observation_count' => count( $observations ),
-                'post_violations'   => $all_violations,
-                'theme_violations'  => $theme_violations,
-                'observations'      => $observations,
-            ];
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/naming/validate
-     * Valideert naamgevingsconventies van us_content_template en us_page_block posts.
-     */
-    register_rest_route( 'aspera/v1', '/naming/validate', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-            global $wpdb;
-
-            $violations  = [];
-            $valid_count = 0;
-
-            // --- us_content_template ---
-            $templates = $wpdb->get_results(
-                "SELECT ID, post_title FROM {$wpdb->posts}
-                 WHERE post_type = 'us_content_template'
-                   AND post_status = 'publish'
-                 ORDER BY post_title"
-            );
-
-            $valid_template_prefixes = [ 'Page - ', 'CPT - ', 'TAX - ' ];
-
-            foreach ( $templates as $t ) {
-                $has_valid = false;
-                foreach ( $valid_template_prefixes as $pfx ) {
-                    if ( strpos( $t->post_title, $pfx ) === 0 ) {
-                        $has_valid = true;
-                        break;
-                    }
-                }
-                if ( $has_valid ) {
-                    $valid_count++;
-                } else {
-                    $violations[] = [
-                        'rule'      => 'wrong_template_prefix',
-                        'severity'  => 'warning',
-                        'post_id'   => (int) $t->ID,
-                        'post_type' => 'us_content_template',
-                        'detail'    => '"' . $t->post_title . '" — verwacht prefix: Page - , CPT -  of TAX - ',
-                    ];
-                }
-            }
-
-            // --- us_page_block ---
-            $blocks = $wpdb->get_results(
-                "SELECT ID, post_title FROM {$wpdb->posts}
-                 WHERE post_type = 'us_page_block'
-                   AND post_status = 'publish'
-                 ORDER BY post_title"
-            );
-
-            $block_exceptions = [ 'Footer', 'Titelbalk', 'Titlebar' ];
-
-            foreach ( $blocks as $b ) {
-                // Check exceptions first
-                $is_exception = false;
-                foreach ( $block_exceptions as $exc ) {
-                    if ( stripos( $b->post_title, $exc ) !== false ) {
-                        $is_exception = true;
-                        break;
-                    }
-                }
-                if ( $is_exception ) {
-                    $valid_count++;
-                    continue;
-                }
-
-                // Check deprecated term
-                if ( stripos( $b->post_title, 'Page Block' ) !== false ) {
-                    $violations[] = [
-                        'rule'      => 'deprecated_page_block_term',
-                        'severity'  => 'warning',
-                        'post_id'   => (int) $b->ID,
-                        'post_type' => 'us_page_block',
-                        'detail'    => '"' . $b->post_title . '" — verouderde term "Page Block", moet "Reusable Block" zijn',
-                    ];
-                    continue;
-                }
-
-                // Check correct prefix
-                if ( strpos( $b->post_title, 'Reusable Block - ' ) === 0 ) {
-                    $valid_count++;
-                } else {
-                    $violations[] = [
-                        'rule'      => 'wrong_block_prefix',
-                        'severity'  => 'warning',
-                        'post_id'   => (int) $b->ID,
-                        'post_type' => 'us_page_block',
-                        'detail'    => '"' . $b->post_title . '" — verwacht prefix "Reusable Block - " (of uitzondering: Footer, Titelbalk)',
-                    ];
-                }
-            }
-
-            return [
-                'status'     => empty( $violations ) ? 'ok' : 'issues_found',
-                'violations' => $violations,
-                'summary'    => [
-                    'templates_checked' => count( $templates ),
-                    'blocks_checked'    => count( $blocks ),
-                    'valid'             => $valid_count,
-                    'violations'        => count( $violations ),
                 ],
             ];
         },
@@ -10405,7 +5713,6 @@ add_action( 'rest_api_init', function () {
             ] );
 
             $acf_slugs    = [];
-            $icon_tracker = [];
 
             foreach ( $acf_posts as $acf_post ) {
                 $config = maybe_unserialize( $acf_post->post_content );
@@ -10422,7 +5729,6 @@ add_action( 'rest_api_init', function () {
                 $rename_capabilities = ! empty( $config['rename_capabilities'] );
 
                 $acf_slugs[]     = $slug;
-                $icon_tracker[]  = [ 'slug' => $slug, 'icon' => $menu_icon, 'type' => 'cpt' ];
                 $post_violations  = [];
                 $post_observations = [];
 
@@ -10442,22 +5748,6 @@ add_action( 'rest_api_init', function () {
                     $post_violations[] = [
                         'rule'   => 'missing_title_support',
                         'detail' => '"' . $slug . '" — publicly_queryable is true maar title ontbreekt in supports',
-                    ];
-                }
-
-                // Regel: standaard of leeg icoon is niet toegestaan
-                if ( empty( $menu_icon ) || $menu_icon === 'dashicons-admin-post' ) {
-                    $post_violations[] = [
-                        'rule'   => 'default_icon',
-                        'detail' => '"' . $slug . '" — CPT gebruikt het standaard icoon (dashicons-admin-post) of heeft geen icoon — geef elk CPT een uniek herkenbaar icoon',
-                    ];
-                }
-
-                // Regel: show_in_rest altijd verplicht
-                if ( ! $show_in_rest ) {
-                    $post_violations[] = [
-                        'rule'   => 'missing_rest',
-                        'detail' => '"' . $slug . '" — show_in_rest is uitgeschakeld — REST API toegang is altijd vereist voor MCP en Claude',
                     ];
                 }
 
@@ -10502,31 +5792,6 @@ add_action( 'rest_api_init', function () {
                     $post_violations[] = [
                         'rule'   => 'empty_labels',
                         'detail' => 'Verplichte labels zijn leeg: ' . implode( ', ', $empty_labels ) . ' — gebruik de ACF genereerknop',
-                    ];
-                }
-
-                // Regel: post type key volgt de {naam}_cpt conventie
-                if ( $slug !== '' && ! preg_match( '/_cpt$/', $slug ) ) {
-                    $post_violations[] = [
-                        'rule'   => 'cpt_slug_missing_suffix',
-                        'detail' => '"' . $slug . '" mist de _cpt suffix — verwacht: "' . $slug . '_cpt"'
-                                    . ( ( $config['import_source'] ?? '' ) === 'cptui' ? ' (geimporteerd uit CPTUI, slug letterlijk overgenomen)' : '' ),
-                    ];
-                }
-
-                // Observatie: post type is exporteerbaar via Tools > Export
-                if ( ! empty( $config['can_export'] ) ) {
-                    $post_observations[] = [
-                        'rule'   => 'cpt_can_export_enabled',
-                        'detail' => '"' . $slug . '" heeft can_export aan — het post type gaat mee in Tools > Export',
-                    ];
-                }
-
-                // Observatie: plural en singular zijn identiek
-                if ( $plural !== '' && $singular !== '' && strtolower( $plural ) === strtolower( $singular ) ) {
-                    $post_observations[] = [
-                        'rule'   => 'plural_singular_identical',
-                        'detail' => 'Plural ("' . $plural . '") en singular ("' . $singular . '") zijn identiek — controleer of dit grammaticaal gerechtvaardigd is',
                     ];
                 }
 
@@ -10582,65 +5847,6 @@ add_action( 'rest_api_init', function () {
                 ];
             }
 
-            // ── 4. Option page iconen toevoegen aan icon_tracker ──────────
-            $opt_pages = get_posts( [
-                'post_type'      => 'acf-ui-options-page',
-                'post_status'    => 'publish',
-                'posts_per_page' => -1,
-            ] );
-            foreach ( $opt_pages as $opt ) {
-                $opt_config   = maybe_unserialize( $opt->post_content );
-                if ( ! is_array( $opt_config ) ) continue;
-                $opt_icon_raw = $opt_config['menu_icon'] ?? [];
-                $opt_icon     = is_array( $opt_icon_raw ) ? ( $opt_icon_raw['value'] ?? '' ) : (string) $opt_icon_raw;
-                if ( empty( $opt_icon ) ) continue;
-                $opt_slug     = $opt_config['menu_slug'] ?? $opt->post_excerpt;
-                $icon_tracker[] = [ 'slug' => $opt_slug, 'icon' => $opt_icon, 'type' => 'option_page' ];
-            }
-
-            // ── 5. Duplicate icoon check (CPTs + option pages) ────────────
-            $governed_icons = [
-                'opt_header'  => 'dashicons-table-row-before',
-                'opt_footer'  => 'dashicons-table-row-after',
-                'opt_widgets' => 'dashicons-table-col-before',
-                'opt_forms'   => 'dashicons-email',
-                'opt_socials' => 'dashicons-share',
-                'nav_cpt'     => 'dashicons-menu-alt3',
-                'links_cpt'   => 'dashicons-admin-links',
-            ];
-
-            $icon_map = [];
-            foreach ( $icon_tracker as $item ) {
-                if ( empty( $item['icon'] ) ) continue;
-                $icon_map[ $item['icon'] ][] = $item['slug'];
-            }
-            foreach ( $icon_map as $icon => $slugs ) {
-                if ( count( $slugs ) < 2 ) continue;
-                foreach ( $slugs as $slug ) {
-                    if ( isset( $governed_icons[ $slug ] ) && $governed_icons[ $slug ] === $icon ) continue;
-
-                    $others           = array_diff( $slugs, [ $slug ] );
-                    $governed_others  = array_filter( $others, function ( $o ) use ( $governed_icons, $icon ) {
-                        return isset( $governed_icons[ $o ] ) && $governed_icons[ $o ] === $icon;
-                    } );
-                    $detail = 'Icoon ' . $icon . ' wordt ook gebruikt door: ' . implode( ', ', $others );
-                    if ( ! empty( $governed_others ) ) {
-                        $detail .= ' (vastgelegd door beleid voor ' . implode( ', ', $governed_others ) . ')';
-                    }
-
-                    $dup = [ 'rule' => 'duplicate_icon', 'detail' => $detail ];
-
-                    foreach ( $cpt_overview as &$entry ) {
-                        if ( $entry['slug'] !== $slug ) continue;
-                        $entry['violations'][] = $dup;
-                        break;
-                    }
-                    unset( $entry );
-
-                    $violations[] = array_merge( [ 'cpt' => $slug ], $dup );
-                }
-            }
-
             $error_count = count( $violations ) + ( $cptui_leftover ? 1 : 0 );
 
             return [
@@ -10663,7 +5869,7 @@ add_action( 'rest_api_init', function () {
      * Geconsolideerde site-audit: aggregeert alle validatie-endpoints, berekent health score.
      *
      * Gebruikt rest_do_request() voor interne REST-aanroepen (geen HTTP overhead).
-     * Categorieën: wpb, grid, colors, acf_slugs, forms, plugins, cpt, db_tables.
+     * Categorieën: zie aspera_get_rules_per_category().
      *
      * Health score: max(0, 100 - sum_of_deductions)
      * Severity tiers: critical (3pt), error (2pt), warning (1pt), observation (0pt)
@@ -10674,269 +5880,6 @@ add_action( 'rest_api_init', function () {
      * - aspera_audit_date   (ISO 8601)
      * - aspera_audit_summary (json)
      */
-
-    // ── /css/unused ──────────────────────────────────────────────────────
-    // Detecteert ongebruikte custom CSS classes in het actieve child theme.
-    // Vergelijkt classes uit style.css met post_content van de 5 relevante
-    // post types. Impreza framework selectors worden overgeslagen.
-    register_rest_route( 'aspera/v1', '/css/unused', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            global $wpdb;
-
-            // ── 1. Lees style.css van het actieve child theme ────────────
-            $theme_dir = get_stylesheet_directory();
-            $css_path  = $theme_dir . '/style.css';
-
-            if ( ! file_exists( $css_path ) ) {
-                return new WP_Error( 'no_css', 'Geen style.css gevonden in het actieve theme.', [ 'status' => 404 ] );
-            }
-
-            $css_content = aspera_read_css_cached( $css_path );
-
-            // Strip de theme header comment (alles vóór eerste */)
-            $header_end = strpos( $css_content, '*/' );
-            if ( $header_end !== false ) {
-                $css_body = substr( $css_content, $header_end + 2 );
-            } else {
-                $css_body = $css_content;
-            }
-
-            // ── 2. Parse CSS: extraheer class-namen per regel ────────────
-            // Bekende Impreza/WordPress framework prefixen — overslaan
-            $framework_prefixes = [
-                'l-',           // layout: l-section, l-footer, l-header, l-canvas, l-main
-                'w-',           // componenten: w-nav, w-btn, w-grid, w-form, w-image
-                'ush_',         // Impreza internals
-                'us-',          // Impreza utility classes
-                'type_',        // modifier
-                'color_',       // modifier
-                'pos_',         // modifier
-                'level_',       // modifier
-                'height_',      // modifier
-                'hover_',       // modifier
-                'no-touch',     // feature detection
-                'menu-item',    // WordPress nav
-                'full_height',  // Impreza modifier
-                'g-cols',       // Impreza grid columns
-                'align_',       // Impreza alignment
-                'valign_',      // Impreza vertical alignment
-                'state_',       // Impreza state
-                'with_',        // Impreza modifier
-                'at_',          // Impreza breakpoint
-                'hidden',       // Impreza visibility
-                'style_',       // Impreza style modifier
-                'size_',        // Impreza size modifier
-                'vc_',          // WPBakery: vc_column_container, vc_column-inner, vc_row_inner
-                'via_',          // Impreza grid via-modifier: via_grid, via_flex
-                'iconpos_',     // Impreza iconbox modifier: iconpos_left, iconpos_right
-                'owl-',         // OWL Carousel: owl-stage-outer, owl-dot, owl-item
-                'wpb_',         // WPBakery wrapper classes: wpb_wrapper, wpb_*
-                'icon_at',      // Impreza icon-positie: icon_atleft, icon_atright
-                // WordPress body class per post type: single, single-post,
-                // single-project_cpt, … Impreza zet die op de body van elk item van
-                // dat post type, dus custom CSS die eraan hangt geldt post-type-breed
-                // en komt per definitie niet in een el_class voor.
-                'single-',
-                // Impreza filter-modifier: mod_dropdown, mod_side, mod_toggle,
-                // mod_default. us-core zet die zelf op het element in
-                // templates/elements/grid_filter.php en list_filter.php, dus ze
-                // staan nooit in een el_class in post_content.
-                'mod_',
-            ];
-
-            // Exact-match klassen die volledig genegeerd worden (framework/3rd-party)
-            $framework_exact = [
-                'has_text_color',             // WordPress block editor
-                'has_font_size',              // WordPress block editor
-                'dotstyle_smudge',            // theme
-                'header_hor',                 // Impreza header-orientatie
-                'single-product',             // WooCommerce body class
-                'woocommerce-message',        // WooCommerce notificatie
-                'dropdown_height',            // navigatie dropdown modifier
-                'post-type-archive-product',  // WooCommerce archief body class
-                'product_meta',               // WooCommerce product meta blok
-                'mfp-title',                  // Magnific Popup — dynamisch door JS, niet in el_class
-                'mfp-close',                  // Magnific Popup — idem
-                'mfp-content',               // Magnific Popup — idem
-                'mfp-wrap',                  // Magnific Popup — idem
-                'mfp-bottom-bar',            // Magnific Popup — idem
-            ];
-
-            // Prefix-patronen die als observation gerapporteerd worden (niet als warning)
-            $observation_prefixes = [
-                'page-id-',     // WordPress body class per pagina-ID
-            ];
-
-            // Strip url(...) inhoud zodat bestandspaden zoals .svg niet als class gematcht worden
-            $css_body_clean = preg_replace( '/url\s*\([^)]*\)/', 'url()', $css_body );
-
-            // Alle classes extraheren uit de CSS (zonder theme header, zonder url-inhoud)
-            preg_match_all( '/\.([a-zA-Z_][a-zA-Z0-9_-]*)/', $css_body_clean, $class_matches );
-            $all_classes = array_unique( $class_matches[1] );
-
-            // Classificeer: custom vs framework
-            $custom_classes    = [];
-            $framework_classes = [];
-
-            foreach ( $all_classes as $class ) {
-                // Exact-match framework klassen — volledig overslaan
-                if ( in_array( $class, $framework_exact, true ) ) {
-                    $framework_classes[] = $class;
-                    continue;
-                }
-                // Prefix-check framework
-                $is_framework = false;
-                foreach ( $framework_prefixes as $prefix ) {
-                    if ( strpos( $class, $prefix ) === 0 || $class === rtrim( $prefix, '-_' ) ) {
-                        $is_framework = true;
-                        break;
-                    }
-                }
-                if ( $is_framework ) {
-                    $framework_classes[] = $class;
-                } else {
-                    $custom_classes[] = $class;
-                }
-            }
-
-            if ( empty( $custom_classes ) ) {
-                return [
-                    'status'              => 'ok',
-                    'unused'              => [],
-                    'used'                => [],
-                    'framework_overrides' => count( $framework_classes ),
-                    'total_custom'        => 0,
-                ];
-            }
-
-            // ── 3. Zoek custom classes in post_content ───────────────────
-            // Doorzoek de 5 relevante post types
-            $post_types = [ 'us_header', 'us_content_template', 'us_page_block', 'us_grid_layout', 'page' ];
-            $placeholders = implode( ',', array_fill( 0, count( $post_types ), '%s' ) );
-
-            $all_content = $wpdb->get_col(
-                $wpdb->prepare(
-                    "SELECT post_content FROM {$wpdb->posts}
-                     WHERE post_type IN ({$placeholders})
-                     AND post_status = 'publish'",
-                    ...$post_types
-                )
-            );
-
-            // Combineer alle post_content + post_excerpt (voor us_grid_layout)
-            $all_excerpts = $wpdb->get_col(
-                $wpdb->prepare(
-                    "SELECT post_excerpt FROM {$wpdb->posts}
-                     WHERE post_type IN ({$placeholders})
-                     AND post_status = 'publish'
-                     AND post_excerpt != ''",
-                    ...$post_types
-                )
-            );
-
-            // Voeg custom CSS classes van nav menu items toe (_menu_item_classes meta)
-            $menu_item_classes = $wpdb->get_col(
-                "SELECT meta_value FROM {$wpdb->postmeta}
-                 WHERE meta_key = '_menu_item_classes'
-                 AND meta_value != 'a:0:{}'"
-            );
-            $menu_class_strings = [];
-            foreach ( $menu_item_classes as $serialized ) {
-                $classes = maybe_unserialize( $serialized );
-                if ( is_array( $classes ) ) {
-                    $menu_class_strings[] = implode( ' ', $classes );
-                }
-            }
-
-            $search_blob = implode( "\n", array_merge( $all_content, $all_excerpts, $menu_class_strings ) );
-
-            // ── 4. Per custom class: zoek in de gecombineerde content ────
-            $unused = [];
-            $used   = [];
-
-            // Bouw per-class een regelnummer-referentie
-            $css_lines = explode( "\n", $css_content );
-
-            foreach ( $custom_classes as $class ) {
-                // Zoek of de class voorkomt in post_content/post_excerpt
-                if ( strpos( $search_blob, $class ) !== false ) {
-                    $used[] = $class;
-                } else {
-                    // Vind het regelnummer in style.css
-                    $line_num = null;
-                    foreach ( $css_lines as $idx => $line ) {
-                        if ( strpos( $line, '.' . $class ) !== false ) {
-                            $line_num = $idx + 1;
-                            break;
-                        }
-                    }
-
-                    // Vind de volledige selector
-                    $selector = null;
-                    preg_match( '/([^{}]*\.' . preg_quote( $class, '/' ) . '[^{]*)\{/', $css_content, $sel_match );
-                    if ( ! empty( $sel_match[1] ) ) {
-                        $selector = trim( $sel_match[1] );
-                    }
-
-                    // Bepaal severity: observation voor bekende WordPress body-class patronen
-                    $unused_severity = 'warning';
-                    foreach ( $observation_prefixes as $obs_prefix ) {
-                        if ( strpos( $class, $obs_prefix ) === 0 ) {
-                            $unused_severity = 'observation';
-                            break;
-                        }
-                    }
-
-                    $unused[] = [
-                        'class'    => $class,
-                        'selector' => $selector,
-                        'line'     => $line_num,
-                        'severity' => $unused_severity,
-                    ];
-                }
-            }
-
-            // ── 5. Prefix check: custom classes moeten ag_ prefix hebben ─
-            $deprecated_prefixes = [ 'qc_', 'sw_', 'lr_', 'jd_', 'ns_', 'vb_' ];
-            $wrong_prefix = [];
-            foreach ( $custom_classes as $class ) {
-                if ( strpos( $class, 'ag_' ) === 0 ) continue;
-                foreach ( $deprecated_prefixes as $dp ) {
-                    if ( strpos( $class, $dp ) === 0 ) {
-                        $line_num = null;
-                        foreach ( $css_lines as $idx => $line ) {
-                            if ( strpos( $line, '.' . $class ) !== false ) {
-                                $line_num = $idx + 1;
-                                break;
-                            }
-                        }
-                        $wrong_prefix[] = [
-                            'rule'     => 'wrong_css_prefix',
-                            'severity' => 'warning',
-                            'class'    => $class,
-                            'prefix'   => $dp,
-                            'line'     => $line_num,
-                            'detail'   => '"' . $class . '" — site-specifiek prefix "' . $dp . '", verwacht "ag_"',
-                        ];
-                        break;
-                    }
-                }
-            }
-
-            $has_issues = ! empty( $unused ) || ! empty( $wrong_prefix );
-            return [
-                'status'              => $has_issues ? 'issues_found' : 'ok',
-                'unused'              => $unused,
-                'wrong_prefix'        => $wrong_prefix,
-                'used'                => $used,
-                'framework_overrides' => count( $framework_classes ),
-                'total_custom'        => count( $custom_classes ),
-            ];
-        },
-    ] );
 
     /**
      * GET /wp-json/aspera/v1/nav/validate
@@ -10974,81 +5917,6 @@ add_action( 'rest_api_init', function () {
                 }
             }
 
-            // 3. Post content search — zoek slug in de 5 relevante post types
-            $post_types = [ 'us_header', 'us_content_template', 'us_page_block', 'us_grid_layout', 'page' ];
-            $pt_in      = implode( ',', array_map( fn( $t ) => $wpdb->prepare( '%s', $t ), $post_types ) );
-
-            // 4. WPBakery default-menu detectie: wp_get_nav_menus() retourneert
-            //    alfabetisch gesorteerd — het eerste menu is de WPBakery default.
-            //    Zoek of er [us_additional_menu ...] shortcodes bestaan ZONDER source= attribuut.
-            $default_menu_slug = $menus[0]->slug;
-            $has_sourceless    = false;
-
-            $sourceless_posts = $wpdb->get_results(
-                "SELECT ID, post_title, post_type, post_content
-                 FROM {$wpdb->posts}
-                 WHERE post_status = 'publish'
-                   AND post_type IN ({$pt_in})
-                   AND post_content LIKE '%us_additional_menu%'"
-            );
-
-            $menu_slugs      = array_map( fn( $m ) => $m->slug, $menus );
-            $default_used_in = [];
-            $broken_refs     = [];
-
-            foreach ( $sourceless_posts as $p ) {
-                // Match [us_additional_menu ...] — met of zonder source= attribuut
-                if ( preg_match_all( '/\[us_additional_menu([^\]]*)\]/', $p->post_content, $m ) ) {
-                    foreach ( $m[1] as $attrs ) {
-                        if ( strpos( $attrs, 'source=' ) === false ) {
-                            // Geen source= → implicit default (eerste menu alfabetisch)
-                            $has_sourceless = true;
-                            $default_used_in[] = $p->post_type . ':' . $p->ID . ' (' . $p->post_title . ') [implicit default]';
-                        } elseif ( preg_match( '/source="([^"]*)"/', $attrs, $src ) ) {
-                            // source= aanwezig → controleer of het menu bestaat
-                            $ref_slug = $src[1];
-                            if ( ! in_array( $ref_slug, $menu_slugs, true ) ) {
-                                $broken_refs[] = [
-                                    'rule'      => 'broken_menu_reference',
-                                    'slug'      => $ref_slug,
-                                    'post_id'   => (int) $p->ID,
-                                    'post_title'=> $p->post_title,
-                                    'post_type' => $p->post_type,
-                                    'detail'    => 'source="' . $ref_slug . '" verwijst naar niet-bestaand menu in ' . $p->post_type . ':' . $p->ID . ' (' . $p->post_title . ')',
-                                ];
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Ook us_header JSON: "source":"slug" in menu:* elementen
-            $headers = $wpdb->get_results(
-                "SELECT ID, post_title, post_content
-                 FROM {$wpdb->posts}
-                 WHERE post_status = 'publish'
-                   AND post_type = 'us_header'"
-            );
-            foreach ( $headers as $h ) {
-                $hdata = json_decode( $h->post_content, true );
-                if ( ! is_array( $hdata ) || ! isset( $hdata['data'] ) ) continue;
-                foreach ( $hdata['data'] as $el_id => $el ) {
-                    if ( strpos( $el_id, 'menu:' ) !== 0 && strpos( $el_id, 'additional_menu:' ) !== 0 ) continue;
-                    $src_slug = $el['source'] ?? '';
-                    if ( $src_slug !== '' && ! in_array( $src_slug, $menu_slugs, true ) ) {
-                        $broken_refs[] = [
-                            'rule'      => 'broken_menu_reference',
-                            'slug'      => $src_slug,
-                            'post_id'   => (int) $h->ID,
-                            'post_title'=> $h->post_title,
-                            'post_type' => 'us_header',
-                            'element'   => $el_id,
-                            'detail'    => 'source:"' . $src_slug . '" verwijst naar niet-bestaand menu in us_header:' . $h->ID . ' (' . $h->post_title . '), element ' . $el_id,
-                        ];
-                    }
-                }
-            }
-
             $result  = [];
             $unused  = [];
 
@@ -11066,25 +5934,6 @@ add_action( 'rest_api_init', function () {
                 // Widget?
                 if ( in_array( $id, $widget_ids, true ) ) {
                     $used_in[] = 'widget';
-                }
-
-                // Post content? (slug kan voorkomen als source="slug" of "source":"slug")
-                $found = $wpdb->get_results( $wpdb->prepare(
-                    "SELECT ID, post_title, post_type
-                     FROM {$wpdb->posts}
-                     WHERE post_status = 'publish'
-                       AND post_type IN ({$pt_in})
-                       AND post_content LIKE %s",
-                    '%' . $wpdb->esc_like( $slug ) . '%'
-                ) );
-
-                foreach ( $found as $p ) {
-                    $used_in[] = $p->post_type . ':' . $p->ID . ' (' . $p->post_title . ')';
-                }
-
-                // WPBakery implicit default?
-                if ( $slug === $default_menu_slug && $has_sourceless ) {
-                    $used_in = array_merge( $used_in, $default_used_in );
                 }
 
                 $entry = [
@@ -11105,68 +5954,6 @@ add_action( 'rest_api_init', function () {
                         'count'   => (int) $menu->count,
                         'rule'    => 'unused_nav_menu',
                         'detail'  => 'Menu "' . $menu->name . '" (slug: ' . $slug . ', ' . $menu->count . ' items) wordt nergens gebruikt',
-                    ];
-                }
-            }
-
-            // ── Naamgevingscontrole ──────────────────────────────────────
-            $naming_issues = [];
-
-            foreach ( $result as $entry ) {
-                $name    = $entry['name'];
-                $used_in = $entry['used_in'];
-
-                // 1. invalid_menu_name — geen "Plaatsing - Naam" patroon
-                if ( strpos( $name, ' - ' ) === false ) {
-                    $naming_issues[] = [
-                        'term_id' => $entry['term_id'],
-                        'name'    => $name,
-                        'slug'    => $entry['slug'],
-                        'rule'    => 'invalid_menu_name',
-                        'detail'  => 'Menu "' . $name . '" mist het patroon "Plaatsing - Naam" (bijv. "Header - Hoofdmenu", "Footer - Links")',
-                    ];
-                    continue; // Geen mismatch-check als naam al ongeldig is
-                }
-
-                // 2. mismatched_menu_placement — plaatsing in naam matcht niet met werkelijk gebruik
-                if ( empty( $used_in ) ) continue; // Ongebruikt menu, mismatch niet relevant
-                // Plaatsing wordt afgeleid uit us_header en footer page blocks; zonder
-                // Impreza bestaan die niet en is de controle niet van toepassing.
-                if ( ! aspera_impreza_installed() ) continue;
-
-                $placement = strtolower( trim( explode( ' - ', $name, 2 )[0] ) );
-
-                // Bepaal waar het menu daadwerkelijk gebruikt wordt
-                $in_header       = false;
-                $in_footer_post  = false;
-                foreach ( $used_in as $ref ) {
-                    if ( strpos( $ref, 'us_header:' ) === 0 ) {
-                        $in_header = true;
-                    }
-                    // Check of de post-titel "footer" bevat (case-insensitive)
-                    if ( preg_match( '/\(([^)]+)\)/', $ref, $ref_m ) ) {
-                        if ( stripos( $ref_m[1], 'footer' ) !== false ) {
-                            $in_footer_post = true;
-                        }
-                    }
-                }
-
-                $mismatch = '';
-                if ( $placement === 'header' && ! $in_header ) {
-                    $mismatch = 'Menu heet "' . $name . '" (plaatsing: header) maar wordt niet gebruikt in een us_header';
-                } elseif ( $placement === 'footer' && $in_header ) {
-                    $mismatch = 'Menu heet "' . $name . '" (plaatsing: footer) maar wordt gebruikt in een us_header';
-                } elseif ( $placement === 'sidebar' && ( $in_header || $in_footer_post ) ) {
-                    $mismatch = 'Menu heet "' . $name . '" (plaatsing: sidebar) maar wordt gebruikt in een ' . ( $in_header ? 'us_header' : 'footer page block' );
-                }
-
-                if ( $mismatch !== '' ) {
-                    $naming_issues[] = [
-                        'term_id' => $entry['term_id'],
-                        'name'    => $name,
-                        'slug'    => $entry['slug'],
-                        'rule'    => 'mismatched_menu_placement',
-                        'detail'  => $mismatch,
                     ];
                 }
             }
@@ -11204,453 +5991,14 @@ add_action( 'rest_api_init', function () {
                 }
             }
 
-            // ── Pagina-controles ─────────────────────────────────────
-            $page_issues = [];
-
-            // Verzamel alle page IDs die in een menu voorkomen + custom labels
-            $menu_page_ids = [];
-            $label_checks  = [];
-
-            foreach ( $menus as $menu ) {
-                foreach ( $menu_items_cache[ $menu->term_id ] as $item ) {
-                    if ( $item->object !== 'page' ) continue;
-                    $page_id = (int) $item->object_id;
-                    $menu_page_ids[ $page_id ] = true;
-
-                    // Custom label check: post_title op nav_menu_item is de aangepaste titel
-                    $custom_label = get_post_field( 'post_title', $item->ID, 'raw' );
-                    if ( $custom_label !== '' ) {
-                        $page_title = get_the_title( $page_id );
-                        if ( $custom_label !== $page_title ) {
-                            $label_checks[] = [
-                                'menu'        => $menu->name,
-                                'item_id'     => (int) $item->ID,
-                                'page_id'     => $page_id,
-                                'page_title'  => $page_title,
-                                'menu_label'  => $custom_label,
-                                'rule'        => 'custom_menu_label',
-                                'detail'      => 'Menu-item in "' . $menu->name . '" toont "' . $custom_label . '" voor pagina "' . $page_title . '" (ID ' . $page_id . ')',
-                            ];
-                        }
-                    }
-                }
-            }
-
-            // Pagina's die niet in een menu voorkomen
-            $all_pages = get_posts( [
-                'post_type'      => 'page',
-                'post_status'    => 'publish',
-                'posts_per_page' => -1,
-                'fields'         => 'ids',
-            ] );
-
-            $not_in_menu = [];
-            foreach ( $all_pages as $pid ) {
-                if ( ! isset( $menu_page_ids[ $pid ] ) ) {
-                    $not_in_menu[] = [
-                        'page_id'    => (int) $pid,
-                        'page_title' => get_the_title( $pid ),
-                        'rule'       => 'page_not_in_menu',
-                        'detail'     => 'Pagina "' . get_the_title( $pid ) . '" (ID ' . $pid . ') komt niet voor in een navigatiemenu',
-                    ];
-                }
-            }
-
-            $page_issues = array_merge( $not_in_menu, $label_checks );
-
-            $has_issues = ! empty( $unused ) || ! empty( $broken_refs ) || ! empty( $naming_issues ) || ! empty( $link_issues ) || ! empty( $page_issues );
+            $has_issues = ! empty( $unused ) || ! empty( $link_issues );
 
             return [
                 'status'           => $has_issues ? 'issues_found' : 'ok',
                 'total_menus'      => count( $menus ),
                 'unused'           => $unused,
-                'broken_references'=> $broken_refs,
-                'naming_issues'    => $naming_issues,
                 'link_issues'      => $link_issues,
-                'page_issues'      => $page_issues,
                 'menus'            => $result,
-            ];
-        },
-    ] );
-
-    // ── Widget validatie ────────────────────────────────────────
-    register_rest_route( 'aspera/v1', '/widgets/validate', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function () {
-            global $wpdb;
-
-            $violations = [];
-
-            // 1. Widgetised sidebar shortcodes in template post types
-            $template_types = [ 'us_content_template', 'us_page_block', 'us_header', 'us_grid_layout', 'us_testimonial' ];
-            $placeholders   = implode( ',', array_fill( 0, count( $template_types ), '%s' ) );
-            $query          = $wpdb->prepare(
-                "SELECT ID, post_title, post_type
-                 FROM {$wpdb->posts}
-                 WHERE post_type IN ({$placeholders})
-                   AND post_status = 'publish'
-                   AND post_content LIKE %s",
-                array_merge( $template_types, [ '%vc_widget_sidebar%' ] )
-            );
-            $sidebar_posts = $wpdb->get_results( $query );
-
-            foreach ( $sidebar_posts as $p ) {
-                $violations[] = [
-                    'rule'    => 'widgetised_sidebar_in_template',
-                    'post_id' => (int) $p->ID,
-                    'detail'  => "[vc_widget_sidebar] in {$p->post_type} \"{$p->post_title}\" (ID {$p->ID})",
-                ];
-            }
-
-            // 2. Extra widget areas (us_widget_areas option)
-            $widget_areas = get_option( 'us_widget_areas', [] );
-            if ( ! is_array( $widget_areas ) ) {
-                $widget_areas = [];
-            }
-            foreach ( $widget_areas as $area ) {
-                $area_name = is_array( $area ) ? ( $area['name'] ?? $area['id'] ?? 'onbekend' ) : (string) $area;
-                $violations[] = [
-                    'rule'   => 'extra_widget_area',
-                    'detail' => "Extra widget area: \"{$area_name}\" — moet verwijderd worden",
-                ];
-            }
-
-            // 3. Default sidebar moet leeg zijn + actieve widgets in alle sidebars detecteren
-            $sidebars = get_option( 'sidebars_widgets', [] );
-            $default  = $sidebars['default_sidebar'] ?? [];
-
-            if ( ! empty( $default ) ) {
-                $violations[] = [
-                    'rule'   => 'default_sidebar_not_empty',
-                    'detail' => 'default_sidebar bevat ' . count( $default ) . ' actieve widget(s)',
-                ];
-            }
-
-            // Helper: analyseer widgets in een sidebar
-            $analyse_widgets = function ( array $widget_ids, string $sidebar_id ) use ( &$violations ) {
-                $location = $sidebar_id === 'default_sidebar' ? '' : " in \"{$sidebar_id}\"";
-
-                foreach ( $widget_ids as $widget_id ) {
-                    if ( ! preg_match( '/^(.+)-(\d+)$/', $widget_id, $wm ) ) continue;
-                    $type = $wm[1];
-                    $num  = (int) $wm[2];
-
-                    $widget_data = get_option( "widget_{$type}", [] );
-                    $instance    = $widget_data[ $num ] ?? [];
-                    $title       = trim( $instance['title'] ?? '' );
-                    $title_info  = $title !== '' ? " Titel: \"{$title}\"." : '';
-
-                    if ( $type === 'text' ) {
-                        $preview  = mb_substr( strip_tags( $instance['text'] ?? '' ), 0, 100 );
-                        $has_body = trim( $instance['text'] ?? '' ) !== '';
-                        $violations[] = [
-                            'rule'   => 'active_widget_text',
-                            'detail' => "Text widget ({$widget_id}){$location}.{$title_info} Inhoud: \"{$preview}\". Vervanging: titel → text-field (H4) + [us_text], body → WYSIWYG + [us_post_custom_field]",
-                        ];
-                    } elseif ( $type === 'nav_menu' ) {
-                        $menu_id   = $instance['nav_menu'] ?? 0;
-                        $menu_obj  = wp_get_nav_menu_object( $menu_id );
-                        $menu_name = $menu_obj ? $menu_obj->name : "ID {$menu_id}";
-                        $violations[] = [
-                            'rule'   => 'active_widget_nav_menu',
-                            'detail' => "Navigation Menu widget ({$widget_id}){$location}.{$title_info} Menu: \"{$menu_name}\". Vervanging: titel → text-field + [us_text] (H4), menu → [us_additional_menu source=\"{$menu_name}\"]",
-                        ];
-                    } else {
-                        $violations[] = [
-                            'rule'   => 'active_widget_other',
-                            'detail' => "Widget ({$widget_id}) type \"{$type}\"{$location}.{$title_info} Deprecated, verwijderen",
-                        ];
-                    }
-                }
-            };
-
-            // Default sidebar widgets
-            if ( ! empty( $default ) ) {
-                $analyse_widgets( $default, 'default_sidebar' );
-            }
-
-            // 4. Actieve widgets in ANDERE sidebars
-            foreach ( $sidebars as $sidebar_id => $widgets ) {
-                if ( $sidebar_id === 'default_sidebar' || $sidebar_id === 'wp_inactive_widgets' || $sidebar_id === 'array_version' ) continue;
-                if ( ! is_array( $widgets ) || empty( $widgets ) ) continue;
-                $analyse_widgets( $widgets, $sidebar_id );
-            }
-
-            return [
-                'status'          => empty( $violations ) ? 'ok' : 'issues_found',
-                'violations'      => $violations,
-                'violation_count' => count( $violations ),
-                'widget_areas'    => array_keys( array_filter( $sidebars, function ( $v, $k ) {
-                    return $k !== 'array_version' && $k !== 'wp_inactive_widgets' && is_array( $v );
-                }, ARRAY_FILTER_USE_BOTH ) ),
-            ];
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/wpb/modules/validate
-     * Detecteert verboden WPBakery Custom CSS/JS op posts en actieve Module Manager modules.
-     * Custom CSS en JS via WPBakery zijn ten strengste verboden — alle styling hoort in
-     * het child theme, alle functionaliteit in plugins.
-     */
-    register_rest_route( 'aspera/v1', '/wpb/modules/validate', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function () {
-            global $wpdb;
-
-            $violations = [];
-
-            // 1. Per-post custom CSS (_wpb_post_custom_css)
-            $css_posts = $wpdb->get_results(
-                "SELECT p.ID, p.post_title, p.post_type, pm.meta_value
-                 FROM {$wpdb->postmeta} pm
-                 JOIN {$wpdb->posts} p ON pm.post_id = p.ID
-                 WHERE pm.meta_key = '_wpb_post_custom_css'
-                   AND pm.meta_value != ''
-                   AND p.post_status = 'publish'"
-            );
-            foreach ( $css_posts as $row ) {
-                $violations[] = [
-                    'rule'      => 'wpb_post_custom_css',
-                    'post_id'   => (int) $row->ID,
-                    'post_title'=> $row->post_title,
-                    'post_type' => $row->post_type,
-                    'preview'   => mb_substr( $row->meta_value, 0, 200 ),
-                    'detail'    => 'WPBakery Custom CSS op ' . $row->post_type . ':' . $row->ID . ' (' . $row->post_title . ')',
-                ];
-            }
-
-            // 2. Per-post custom JS header + footer
-            $js_posts = $wpdb->get_results(
-                "SELECT p.ID, p.post_title, p.post_type, pm.meta_key, pm.meta_value
-                 FROM {$wpdb->postmeta} pm
-                 JOIN {$wpdb->posts} p ON pm.post_id = p.ID
-                 WHERE pm.meta_key IN ('_wpb_post_custom_js_header', '_wpb_post_custom_js_footer')
-                   AND pm.meta_value != ''
-                   AND p.post_status = 'publish'"
-            );
-            foreach ( $js_posts as $row ) {
-                $location = strpos( $row->meta_key, 'header' ) !== false ? 'header' : 'footer';
-                $violations[] = [
-                    'rule'      => 'wpb_post_custom_js',
-                    'post_id'   => (int) $row->ID,
-                    'post_title'=> $row->post_title,
-                    'post_type' => $row->post_type,
-                    'location'  => $location,
-                    'preview'   => mb_substr( $row->meta_value, 0, 200 ),
-                    'detail'    => 'WPBakery Custom JS (' . $location . ') op ' . $row->post_type . ':' . $row->ID . ' (' . $row->post_title . ')',
-                ];
-            }
-
-            // 3. Module Manager — alle modules moeten uit staan
-            $modules_raw = get_option( 'wpb_js_modules', '' );
-            $modules     = ( is_string( $modules_raw ) && $modules_raw !== '' ) ? json_decode( $modules_raw, true ) : null;
-
-            // Optie ontbreekt: WPBakery valt terug op zijn eigen default, alle modules enabled.
-            if ( ! is_array( $modules ) ) {
-                $modules = [
-                    'vc-seo'                => true,
-                    'vc-ai'                 => true,
-                    'vc-automapper'         => true,
-                    'vc-custom-js'          => true,
-                    'vc-custom-css'         => true,
-                    'vc-post-custom-layout' => true,
-                    'vc-scroll-to-element'  => true,
-                    'vc-color-picker'       => true,
-                    'vc-typography'         => true,
-                ];
-            }
-
-            $active_modules = [];
-            foreach ( $modules as $module => $enabled ) {
-                if ( $enabled === true ) {
-                    $active_modules[] = $module;
-                    $violations[] = [
-                        'rule'         => 'wpb_module_active',
-                        'module'       => $module,
-                        'detail'       => 'WPBakery Module Manager: "' . $module . '" is actief — alle modules moeten uitgeschakeld zijn',
-                        'proposed_fix' => [
-                            'fixable' => true,
-                            'action'  => 'disable_wpb_modules',
-                        ],
-                    ];
-                }
-            }
-
-            // 4. Beheerder-rol: post types moeten disabled zijn (vc_access_rules_post_types === false)
-            //    Overslaan als er naast de Aspera-account geen andere users zijn: dan is er
-            //    niemand wiens rechten of zichtbaarheid beperkt hoeft te worden.
-            $only_aspera_user = aspera_only_aspera_user();
-            $beheerder_role = null;
-            if ( ! $only_aspera_user && function_exists( 'wp_roles' ) ) {
-                $all_roles = wp_roles()->roles ?? [];
-                foreach ( $all_roles as $slug => $data ) {
-                    if ( strtolower( $slug ) === 'beheerder' ) {
-                        $beheerder_role = [ 'slug' => $slug, 'name' => $data['name'] ?? '', 'capabilities' => $data['capabilities'] ?? [] ];
-                        break;
-                    }
-                }
-            }
-            if ( is_array( $beheerder_role ) ) {
-                $caps        = $beheerder_role['capabilities'];
-                $pt_setting  = array_key_exists( 'vc_access_rules_post_types', $caps ) ? $caps['vc_access_rules_post_types'] : null;
-                if ( $pt_setting !== false ) {
-                    $shown = is_string( $pt_setting ) ? '"' . $pt_setting . '"' : ( $pt_setting === true ? 'true' : ( $pt_setting === null ? 'ontbreekt' : var_export( $pt_setting, true ) ) );
-                    $violations[] = [
-                        'rule'   => 'beheerder_post_types_not_disabled',
-                        'role'   => $beheerder_role['slug'],
-                        'detail' => 'Beheerder-rol "' . $beheerder_role['slug'] . '" (' . $beheerder_role['name'] . '): vc_access_rules_post_types = ' . $shown . ' (verwacht: false)',
-                    ];
-                }
-            }
-
-            return [
-                'status'          => empty( $violations ) ? 'ok' : 'issues_found',
-                'violations'      => $violations,
-                'active_modules'  => $active_modules,
-                'module_settings' => $modules,
-                'beheerder_role'  => $beheerder_role !== null ? [ 'slug' => $beheerder_role['slug'], 'name' => $beheerder_role['name'] ] : null,
-                'beheerder_check_skipped' => $only_aspera_user ? 'geen andere users dan Aspera' : null,
-            ];
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/wpb/templates/validate
-     * Detecteert opgeslagen WPBakery templates in wp_options (wpb_js_templates).
-     * Vrijwel altijd onnodig — signaleer voor verwijdering.
-     */
-    register_rest_route( 'aspera/v1', '/wpb/templates/validate', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function () {
-            $raw       = get_option( 'wpb_js_templates', '' );
-            $templates = is_string( $raw ) && ! empty( $raw ) ? maybe_unserialize( $raw ) : $raw;
-            $count     = is_array( $templates ) ? count( $templates ) : 0;
-
-            $violations = [];
-            if ( $count > 0 ) {
-                $violations[] = [
-                    'rule'   => 'wpb_saved_templates',
-                    'count'  => $count,
-                    'detail' => $count . ' opgeslagen WPBakery template(s) gevonden in wpb_js_templates — verwijder via WPBakery Templates venster',
-                ];
-            }
-
-            return [
-                'status'     => empty( $violations ) ? 'ok' : 'issues_found',
-                'violations' => $violations,
-                'count'      => $count,
-            ];
-        },
-    ] );
-
-    // ── Theme breakpoint validatie ──────────────────────────────
-    register_rest_route( 'aspera/v1', '/theme/breakpoints', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function () {
-            $opts = get_option( 'usof_options_Impreza', [] );
-            if ( ! is_array( $opts ) || empty( $opts ) ) {
-                return new WP_Error( 'no_theme_options', 'usof_options_Impreza niet gevonden of ongeldig', [ 'status' => 404 ] );
-            }
-
-            $keys = [
-                'site_content_width',
-                'laptops_breakpoint',
-                'tablets_breakpoint',
-                'mobiles_breakpoint',
-                'columns_stacking_width',
-                'disable_effects_width',
-            ];
-
-            $values = [];
-            foreach ( $keys as $k ) {
-                $values[ $k ] = isset( $opts[ $k ] ) ? (int) $opts[ $k ] : null;
-            }
-
-            $issues = [];
-
-            // Regel 1: mobile groep moet identiek zijn
-            $mobile_bp   = $values['mobiles_breakpoint'];
-            $col_stack   = $values['columns_stacking_width'];
-            $disable_fx  = $values['disable_effects_width'];
-
-            if ( $mobile_bp !== null ) {
-                if ( $col_stack !== null && $col_stack !== $mobile_bp ) {
-                    $issues[] = [
-                        'rule'   => 'breakpoint_mobile_group_mismatch',
-                        'detail' => "columns_stacking_width ({$col_stack}px) wijkt af van mobiles_breakpoint ({$mobile_bp}px)",
-                    ];
-                }
-                if ( $disable_fx !== null && $disable_fx !== $mobile_bp ) {
-                    $issues[] = [
-                        'rule'   => 'breakpoint_mobile_group_mismatch',
-                        'detail' => "disable_effects_width ({$disable_fx}px) wijkt af van mobiles_breakpoint ({$mobile_bp}px)",
-                    ];
-                }
-            }
-
-            // Regel 2: logische volgorde laptops > tablets > mobiles
-            $laptops = $values['laptops_breakpoint'];
-            $tablets = $values['tablets_breakpoint'];
-            $mobiles = $values['mobiles_breakpoint'];
-
-            if ( $laptops !== null && $tablets !== null && $laptops <= $tablets ) {
-                $issues[] = [
-                    'rule'   => 'breakpoint_order_invalid',
-                    'detail' => "laptops_breakpoint ({$laptops}px) <= tablets_breakpoint ({$tablets}px)",
-                ];
-            }
-            if ( $tablets !== null && $mobiles !== null && $tablets <= $mobiles ) {
-                $issues[] = [
-                    'rule'   => 'breakpoint_order_invalid',
-                    'detail' => "tablets_breakpoint ({$tablets}px) <= mobiles_breakpoint ({$mobiles}px)",
-                ];
-            }
-
-            // Regel 3: conventie-afwijking
-            if ( $tablets !== null && $tablets !== 1100 ) {
-                $issues[] = [
-                    'rule'   => 'breakpoint_convention_deviation',
-                    'detail' => "tablets_breakpoint is {$tablets}px (conventie: 1100px)",
-                ];
-            }
-            if ( $mobiles !== null && $mobiles !== 900 ) {
-                $issues[] = [
-                    'rule'   => 'breakpoint_convention_deviation',
-                    'detail' => "mobiles_breakpoint is {$mobiles}px (conventie: 900px)",
-                ];
-            }
-
-            // Regel 4: breakpoints mogen niet hoger zijn dan site_content_width
-            $content_w = $values['site_content_width'];
-            if ( $content_w !== null ) {
-                foreach ( [ 'laptops_breakpoint', 'tablets_breakpoint', 'mobiles_breakpoint' ] as $bp_key ) {
-                    if ( $values[ $bp_key ] !== null && $values[ $bp_key ] > $content_w ) {
-                        $issues[] = [
-                            'rule'   => 'breakpoint_exceeds_content_width',
-                            'detail' => "{$bp_key} ({$values[$bp_key]}px) > site_content_width ({$content_w}px)",
-                        ];
-                    }
-                }
-
-                // Regel 5: laptops_breakpoint moet gelijk zijn aan site_content_width
-                if ( $laptops !== null && $laptops !== $content_w ) {
-                    $issues[] = [
-                        'rule'   => 'laptops_breakpoint_mismatch',
-                        'detail' => "laptops_breakpoint ({$laptops}px) != site_content_width ({$content_w}px) — moet identiek zijn voor correct responsive gedrag",
-                    ];
-                }
-            }
-
-            return [
-                'status'      => empty( $issues ) ? 'ok' : 'issues_found',
-                'values'      => $values,
-                'issues'      => $issues,
-                'issue_count' => count( $issues ),
             ];
         },
     ] );
@@ -12070,9 +6418,6 @@ add_action( 'rest_api_init', function () {
             if ( $on( 'wpFastestCacheCombineJs' ) ) { $violations[] = [ 'rule' => 'cache_combine_js_enabled', 'detail' => 'Combine JS staat aan, moet uit' ]; }
             if ( $off( 'wpFastestCacheGzip' ) ) { $violations[] = [ 'rule' => 'cache_gzip_disabled',             'detail' => 'Gzip staat uit' ]; }
             if ( $off( 'wpFastestCacheLBC' )  ) { $violations[] = [ 'rule' => 'cache_browser_caching_disabled', 'detail' => 'Leverage Browser Caching staat uit' ]; }
-            if ( $on( 'wpFastestCacheDisableEmojis' ) === false ) {
-                $violations[] = [ 'rule' => 'cache_emojis_enabled', 'detail' => 'Disable Emojis staat uit (emojis worden geladen)' ];
-            }
             if ( $on( 'wpFastestCacheMobileTheme' ) ) {
                 $violations[] = [ 'rule' => 'cache_mobile_theme_enabled', 'detail' => 'Aparte mobiele cache staat aan' ];
             }
@@ -12192,98 +6537,16 @@ add_action( 'rest_api_init', function () {
             // ── Severity mapping per rule ─────────────────────────────────
             $severity_map = [
                 // wpb/validate/all
-                'hardcoded_label'             => 'error',
-                'hardcoded_text_no_dynamic_support' => 'observation',
-                'hardcoded_image'             => 'error',
-                'hardcoded_link'              => 'error',
-                'empty_style_attr'            => 'warning',
-                'missing_hide_empty'          => 'warning',
-                'missing_color_link'          => 'warning',
-                'missing_hide_with_empty_link'=> 'warning',
-                'css_forbidden'               => 'warning',
-                'design_css_forbidden'        => 'error',
-                'wrong_option_syntax'         => 'critical',
-                'missing_acf_link'            => 'error',
-                'wrong_link_field_prefix'     => 'critical',
-                'missing_el_class'            => 'warning',
-                'missing_remove_rows'         => 'error',
-                'parent_row_with_siblings'    => 'error',
-                'hardcoded_bg_image'          => 'error',
-                'hardcoded_bg_video'          => 'error',
-                'wrong_bg_video_disable_width' => 'warning',
-                'redundant_row_height'        => 'warning',
-                'responsive_breakpoint_width_mismatch' => 'warning',
-                'empty_btn_style'             => 'warning',
-                'scroll_effect_forbidden'     => 'warning',
-                'vc_video_wrong_attribute'    => 'warning',
-                'missing_columns_reverse'     => 'error',
-                'unexpected_columns_reverse'  => 'error',
-                'columns_reverse_single_column' => 'warning',
-                'wpforms_deprecated'          => 'warning',
-                'animate_detected'            => 'observation',
-                'responsive_hide_detected'    => 'observation',
-                'duplicate_acf_fields'        => 'warning',
                 'unused_acf_field'            => 'warning',
-                'unknown_acf_field'           => 'error',
-                'us_image_wrong_size'         => 'warning',
-
-                // grid/validate — image:* (us_header only)
-                'image_lazy_loading_enabled'  => 'error',
-                'image_missing_homepage_link' => 'error',
-                'image_has_ratio'             => 'error',
-                'image_has_style'             => 'error',
-                'image_wrong_size'            => 'warning',
-                'hardcoded_border_radius'     => 'warning',
-                'hardcoded_element_text'      => 'warning',
 
                 // media — framework + WP core media-instellingen
-                'image_sizes_registered'        => 'warning',
-                'big_image_threshold_wrong'     => 'warning',
-                'delete_unused_images_disabled' => 'warning',
-                'wp_image_size_nonzero'         => 'warning',
-                'wp_thumbnail_crop_enabled'     => 'warning',
-
-                // colors/validate
-                'deprecated_hex_var'          => 'observation',
-                'deprecated_custom_var'       => 'warning',
-                'hardcoded_hex_color'         => 'error',
-                'deprecated_theme_var'        => 'error',
-                'unknown_theme_var'           => 'warning',
-                'rgba_color'                  => 'observation',
-
-                // acf/validate/slugs
-                'missing_number'              => 'error',
-                'wrong_opt_format'            => 'error',
-                'wrong_cpt_format'            => 'error',
-                'wrong_page_format'           => 'error',
-                'wrong_cpt_format_multi'      => 'observation',
-                'wrong_page_format_multi'     => 'observation',
-
-                // forms/validate
-                'cform_inbound_disabled'      => 'critical',
-                'missing_receiver_email'      => 'critical',
-                'hardcoded_receiver_email'    => 'error',
-                'missing_button_text'         => 'warning',
-                'hardcoded_button_text'       => 'error',
-                'empty_button_style'          => 'warning',
-                'missing_success_message'     => 'warning',
-                'hardcoded_success_message'   => 'error',
-                'missing_email_subject'       => 'warning',
-                'missing_email_message'       => 'warning',
-                'missing_field_list'          => 'warning',
-                'missing_recaptcha'           => 'critical',
-                'missing_email_field'         => 'error',
-                'wrong_email_field_type'      => 'error',
-                'empty_option_field'          => 'error',
 
                 // plugins/validate
                 'extra_plugin'                => 'observation',
+                'impreza_component_installed' => 'warning',
                 'maintenance_mode_active'     => 'warning',
 
                 // cpt/validate
-                'missing_rest'                => 'warning',
-                'default_icon'                => 'warning',
-                'duplicate_icon'              => 'warning',
                 'empty_labels'                => 'error',
                 'unexpected_supports'         => 'warning',
                 'missing_title_support'       => 'error',
@@ -12296,65 +6559,22 @@ add_action( 'rest_api_init', function () {
                 'orphaned_post_type'          => 'warning',
                 'orphaned_plugin_options'     => 'warning',
                 'impreza_leftover_options'    => 'warning',
+                'impreza_leftover_posts'      => 'warning',
+                'impreza_leftover_meta'       => 'warning',
                 'orphaned_plugin_meta'        => 'warning',
                 'wpo_schedule_disabled'       => 'warning',
                 'wpo_schedule_wrong_interval' => 'warning',
                 'wpo_cleanup_task_missing'    => 'warning',
 
-                // css/unused
-                'unused_css_class'            => 'warning',
-                'wrong_css_prefix'            => 'warning',
-
                 // nav/validate
                 'unused_nav_menu'             => 'warning',
-                'broken_menu_reference'       => 'error',
-                'invalid_menu_name'           => 'warning',
-                'mismatched_menu_placement'   => 'warning',
                 'external_link_no_target_blank' => 'warning',
-                'page_not_in_menu'            => 'observation',
-                'custom_menu_label'           => 'observation',
 
-                // widgets/validate
-                'widgetised_sidebar_in_template' => 'error',
-                'extra_widget_area'              => 'error',
-                'default_sidebar_not_empty'      => 'error',
-                'active_widget_text'             => 'error',
-                'active_widget_nav_menu'         => 'error',
-                'active_widget_other'            => 'error',
-
-                // wpb/modules/validate
-                'wpb_post_custom_css'         => 'critical',
-                'wpb_post_custom_js'          => 'critical',
-                'beheerder_post_types_not_disabled' => 'critical',
-
-                // wpb/templates/validate
-                'wpb_saved_templates'         => 'warning',
-                'wpb_module_active'           => 'critical',
-
-                // theme/breakpoints
-                'breakpoint_mobile_group_mismatch' => 'error',
-                'breakpoint_order_invalid'         => 'error',
-                'breakpoint_convention_deviation'   => 'observation',
-                'breakpoint_exceeds_content_width'  => 'error',
-                'laptops_breakpoint_mismatch'       => 'error',
 
                 // taxonomy/validate
                 'orphaned_taxonomy'                    => 'warning',
                 'orphaned_taxonomy_has_dependencies'    => 'warning',
                 'taxonomy_backup_present'               => 'observation',
-
-                // header/validate
-                'custom_breakpoint_invalid_order'        => 'error',
-                'custom_breakpoint_exceeds_content_width'=> 'warning',
-                'custom_breakpoint_active'               => 'observation',
-                'orientation_vertical_forbidden'         => 'error',
-                'menu_mobile_always'                     => 'observation',
-                'menu_mobile_exceeds_content_width'      => 'observation',
-
-                // acf/validate/locations
-                'orphaned_location_taxonomy'             => 'error',
-                'orphaned_location_term'                 => 'warning',
-                'empty_location_term'                    => 'observation',
 
                 // acf/validate/all
                 'missing_name'                           => 'error',
@@ -12362,49 +6582,19 @@ add_action( 'rest_api_init', function () {
                 'mixed_choice_key_types'                 => 'warning',
                 'wysiwyg_media_upload_enabled'           => 'warning',
                 'page_link_missing_allow_null'           => 'warning',
-                'wrong_group_name_prefix'                => 'warning',
 
                 // meta/validate
                 'orphaned_meta'                          => 'warning',
-                'orphaned_meta_in_templates'             => 'error',
                 'orphaned_meta_slug_mismatch'            => 'warning',
-                'orphaned_meta_slug_mismatch_in_templates' => 'error',
                 'stale_meta_field_key'                   => 'observation',
 
                 // options/validate
                 'orphaned_option'                        => 'warning',
 
-                // naming/validate
-                'wrong_template_prefix'                  => 'warning',
-                'wrong_block_prefix'                     => 'warning',
-                'deprecated_page_block_term'             => 'warning',
-
-                // options/config/validate
-                'wrong_option_slug'                      => 'warning',
-                'wrong_option_position'                  => 'warning',
-                'wrong_option_icon'                      => 'warning',
-
-                // acf/validate/slugs
-                'missing_number'                         => 'error',
-                'wrong_opt_format'                       => 'error',
-                'wrong_cpt_format'                       => 'error',
-                'wrong_page_format'                      => 'error',
-                'wrong_cpt_format_multi'                 => 'observation',
-                'wrong_page_format_multi'                => 'observation',
 
                 // theme/check
-                'wrong_active_theme'                     => 'observation',
-                'impreza_license_inactive'               => 'critical',
-                'impreza_license_dev_activated'          => aspera_host_is_subdomain() ? 'observation' : 'warning',
                 'unauthorized_installed_theme'           => 'warning',
-                'theme_recaptcha_site_key_missing'       => 'critical',
-                'theme_recaptcha_secret_key_missing'     => 'critical',
-                'theme_optimize_assets_disabled'         => 'warning',
-                'theme_additional_settings_enabled'      => 'warning',
-                'theme_schema_markup_disabled'           => 'warning',
-                'theme_sidebar_titlebar_enabled'         => 'observation',
-                'theme_gfonts_merge_disabled'            => 'warning',
-                'cpt_slug_missing_suffix'                => 'warning',
+                'theme_mwai_log_present'                 => 'warning',
                 'smtp_plugin_inactive'                   => 'warning',
                 'smtp_announcements_visible'             => 'warning',
                 'smtp_dashboard_widget_visible'          => 'warning',
@@ -12417,16 +6607,11 @@ add_action( 'rest_api_init', function () {
                 'smtp_optimize_sending_enabled'          => 'critical',
                 'smtp_from_email_not_forced'             => 'warning',
                 'smtp_from_name_not_forced'              => 'warning',
-                'cpt_can_export_enabled'                 => 'observation',
-                'plural_singular_identical'              => 'observation',
                 'search_engine_noindex'                  => aspera_host_is_subdomain() ? 'warning' : 'critical',
                 'missing_favicon'                        => 'warning',
                 'permalink_structure_invalid'            => 'critical',
-                'posts_per_page_invalid'                 => 'warning',
-                'posts_per_rss_invalid'                  => 'warning',
                 'homepage_on_latest_posts'               => 'critical',
                 'homepage_missing'                       => 'critical',
-                'homepage_unexpected_title'              => 'observation',
                 'date_format_invalid'                    => 'warning',
                 'timezone_invalid'                       => 'warning',
                 'site_language_invalid'                  => 'warning',
@@ -12438,15 +6623,6 @@ add_action( 'rest_api_init', function () {
                 'php_version_outdated'                   => 'warning',
                 'php_memory_limit_low'                   => 'warning',
                 'orphaned_wpforms_scheduled_actions'     => 'warning',
-                'scroll_breakpoint_not_1px'              => 'observation',
-                'scroll_breakpoint_inconsistent'         => 'observation',
-                'centering_missing'                      => 'warning',
-                'centering_unexpected'                   => 'warning',
-                'header_element_unused'                  => 'observation',
-                'menu_mobile_behavior_not_label_and_arrow' => 'warning',
-                'menu_mobile_icon_size_too_large'        => 'warning',
-                'menu_mobile_icon_size_inconsistent'     => 'warning',
-                'menu_align_edges_enabled'               => 'observation',
 
                 // cache/validate (WP Fastest Cache)
                 'cache_disabled'                         => 'critical',
@@ -12466,7 +6642,6 @@ add_action( 'rest_api_init', function () {
                 'cache_combine_js_enabled'               => 'critical',
                 'cache_gzip_disabled'                    => 'warning',
                 'cache_browser_caching_disabled'         => 'critical',
-                'cache_emojis_enabled'                   => 'warning',
                 'cache_mobile_theme_enabled'             => 'warning',
                 'cache_logged_in_user_enabled'           => 'warning',
                 'cache_timeout_missing'                  => 'critical',
@@ -12481,31 +6656,16 @@ add_action( 'rest_api_init', function () {
 
             // ── Per-categorie caps ────────────────────────────────────────
             $category_caps = [
-                'wpb'        => 15,
-                'grid'       => 15,
-                'colors'     => 10,
-                'forms'      => 10,
                 'plugins'    => 10,
                 'cpt'        => 10,
                 'db_tables'  =>  5,
-                'css'        =>  5,
                 'nav'        =>  5,
-                'wpb_modules'      =>  10,
-                'theme_breakpoints'=>   5,
-                'widgets'          =>  10,
-                'wpb_templates'    =>   5,
                 'taxonomy'         =>   5,
-                'header_config'    =>   5,
                 'acf_fields'       =>  10,
                 'meta_orphaned'    =>   5,
                 'options_orphaned' =>   5,
-                'naming'           =>   5,
-                'options_config'   =>   5,
-                'acf_slugs'        =>  10,
-                'acf_locations'    =>   5,
                 'theme_check'      =>   5,
                 'wp_settings'      =>  10,
-                'media'            =>  10,
                 'cache'            =>   5,
                 'smtp'             =>   5,
                 'security'         =>  20,
@@ -12519,43 +6679,9 @@ add_action( 'rest_api_init', function () {
             ];
 
             // ── Helper: interne REST call ─────────────────────────────────
-            // ── Stack-afhankelijke categorieën ────────────────────────────
-            // Regels voor Impreza of WPBakery zijn niet van toepassing op een
-            // site zonder dat onderdeel (bv. na migratie naar een eigen thema).
-            // Zulke categorieën worden niet aangeroepen, tellen niet mee in de
-            // score en komen in 'not_applicable' terecht.
-            $has_impreza  = aspera_impreza_installed();
-            $has_wpbakery = aspera_wpbakery_installed();
-            $na_routes    = []; // route => categorie
-            if ( ! $has_wpbakery ) {
-                $na_routes += [
-                    'wpb/validate/all'       => 'wpb',
-                    'wpb/modules/validate'   => 'wpb_modules',
-                    'wpb/templates/validate' => 'wpb_templates',
-                    'css/unused'             => 'css',
-                ];
-            }
-            if ( ! $has_impreza ) {
-                $na_routes += [
-                    'grid/validate'     => 'grid',
-                    'colors/validate'   => 'colors',
-                    'theme/breakpoints' => 'theme_breakpoints',
-                    'header/validate'   => 'header_config',
-                    'naming/validate'   => 'naming',
-                    'forms/validate'    => 'forms',
-                ];
-            }
             $not_applicable = [];
-            foreach ( $na_routes as $na_cat ) {
-                $not_applicable[ $na_cat ] = in_array( $na_cat, [ 'wpb', 'wpb_modules', 'wpb_templates', 'css' ], true )
-                    ? 'WPBakery niet geïnstalleerd'
-                    : 'Impreza niet geïnstalleerd';
-            }
 
-            $call = function ( string $route, array $params = [] ) use ( $na_routes ): array {
-                if ( isset( $na_routes[ $route ] ) ) {
-                    return []; // niet van toepassing; categorie wordt hieronder verwijderd
-                }
+            $call = function ( string $route, array $params = [] ): array {
                 $request = new WP_REST_Request( 'GET', '/aspera/v1/' . $route );
                 foreach ( $params as $k => $v ) {
                     $request->set_param( $k, $v );
@@ -12573,140 +6699,17 @@ add_action( 'rest_api_init', function () {
             // ── Endpoints aanroepen ───────────────────────────────────────
             $categories = [];
 
-            // 1. WPB validate (alle pagina's, max 100 per keer)
-            $wpb = $call( 'wpb/validate/all', [ 'per_page' => 100, 'post_types' => 'us_content_template,us_page_block,page' ] );
-            $wpb_violations = [];
-            if ( ! isset( $wpb['_error'] ) ) {
-                foreach ( $wpb['violations'] ?? [] as $v ) {
-                    $rule     = $v['rule'] ?? 'unknown';
-                    $sev      = $severity_map[ $rule ] ?? 'warning';
-                    $entry = [
-                        'rule'     => $rule,
-                        'severity' => $sev,
-                        'post_id'  => $v['post_id'] ?? null,
-                        'detail'   => $v['detail'] ?? $v['snippet'] ?? '',
-                    ];
-                    if ( isset( $v['location'] ) )     $entry['location']     = $v['location'];
-                    if ( isset( $v['proposed_fix'] ) ) $entry['proposed_fix'] = $v['proposed_fix'];
-                    $wpb_violations[] = $entry;
-                }
-                // Paginering: als er meer pagina's zijn, ophalen
-                $total_pages = $wpb['total_pages'] ?? 1;
-                for ( $p = 2; $p <= $total_pages; $p++ ) {
-                    $extra = $call( 'wpb/validate/all', [ 'per_page' => 100, 'page' => $p, 'post_types' => 'us_content_template,us_page_block,page' ] );
-                    foreach ( $extra['violations'] ?? [] as $v ) {
-                        $rule     = $v['rule'] ?? 'unknown';
-                        $sev      = $severity_map[ $rule ] ?? 'warning';
-                        $entry = [
-                            'rule'     => $rule,
-                            'severity' => $sev,
-                            'post_id'  => $v['post_id'] ?? null,
-                            'detail'   => $v['detail'] ?? $v['snippet'] ?? '',
-                        ];
-                        if ( isset( $v['location'] ) )     $entry['location']     = $v['location'];
-                        if ( isset( $v['proposed_fix'] ) ) $entry['proposed_fix'] = $v['proposed_fix'];
-                        $wpb_violations[] = $entry;
-                    }
-                }
-            }
-            $categories['wpb'] = [
-                'violation_count' => count( $wpb_violations ),
-                'violations'      => $wpb_violations,
-                'error'           => $wpb['_error'] ?? null,
-            ];
-
-            // 2. Grid validate
-            $grid = $call( 'grid/validate' );
-            $grid_violations = [];
-            if ( ! isset( $grid['_error'] ) ) {
-                foreach ( $grid['grids'] ?? [] as $g ) {
-                    foreach ( $g['violations'] ?? [] as $v ) {
-                        $rule = $v['rule'] ?? 'unknown';
-                        $sev  = $severity_map[ $rule ] ?? 'warning';
-                        $entry = [
-                            'rule'     => $rule,
-                            'severity' => $sev,
-                            'post_id'  => $g['post_id'] ?? null,
-                            'detail'   => $v['detail'] ?? '',
-                        ];
-                        if ( isset( $v['proposed_fix'] ) ) $entry['proposed_fix'] = $v['proposed_fix'];
-                        $grid_violations[] = $entry;
-                    }
-                }
-            }
-            $categories['grid'] = [
-                'violation_count' => count( $grid_violations ),
-                'violations'      => $grid_violations,
-                'error'           => $grid['_error'] ?? null,
-            ];
-
-            // 3. Colors validate
-            $colors = $call( 'colors/validate' );
-            $color_violations = [];
-            if ( ! isset( $colors['_error'] ) ) {
-                foreach ( $colors['post_violations'] ?? [] as $v ) {
-                    $rule = $v['rule'] ?? 'unknown';
-                    $sev  = $severity_map[ $rule ] ?? 'warning';
-                    $color_violations[] = [
-                        'rule'     => $rule,
-                        'severity' => $sev,
-                        'post_id'  => $v['post_id'] ?? null,
-                        'detail'   => $v['detail'] ?? '',
-                    ];
-                }
-                foreach ( $colors['theme_violations'] ?? [] as $v ) {
-                    $rule = $v['rule'] ?? 'unknown';
-                    $sev  = $severity_map[ $rule ] ?? 'warning';
-                    $color_violations[] = [
-                        'rule'     => $rule,
-                        'severity' => $sev,
-                        'detail'   => $v['detail'] ?? '',
-                    ];
-                }
-            }
-            $categories['colors'] = [
-                'violation_count' => count( $color_violations ),
-                'violations'      => $color_violations,
-                'error'           => $colors['_error'] ?? null,
-            ];
-
-            // 4. Forms validate
-            $forms = $call( 'forms/validate' );
-            $form_violations = [];
-            if ( ! isset( $forms['_error'] ) ) {
-                // Site-wide violations (cform_inbound_disabled)
-                foreach ( $forms['site_violations'] ?? [] as $v ) {
-                    $rule = $v['rule'] ?? 'unknown';
-                    $sev  = $severity_map[ $rule ] ?? 'warning';
-                    $form_violations[] = [
-                        'rule'     => $rule,
-                        'severity' => $sev,
-                        'detail'   => $v['detail'] ?? '',
-                    ];
-                }
-                foreach ( $forms['forms'] ?? [] as $f ) {
-                    foreach ( $f['violations'] ?? [] as $v ) {
-                        $rule = $v['rule'] ?? 'unknown';
-                        $sev  = $severity_map[ $rule ] ?? 'warning';
-                        $form_violations[] = [
-                            'rule'     => $rule,
-                            'severity' => $sev,
-                            'post_id'  => $f['post_id'] ?? null,
-                            'detail'   => $v['detail'] ?? '',
-                        ];
-                    }
-                }
-            }
-            $categories['forms'] = [
-                'violation_count' => count( $form_violations ),
-                'violations'      => $form_violations,
-                'error'           => $forms['_error'] ?? null,
-            ];
-
             // 6. Plugins validate (whitelist: alleen extra plugins flaggen)
             $plugins = $call( 'plugins/validate' );
             $plugin_violations = [];
             if ( ! isset( $plugins['_error'] ) ) {
+                foreach ( $plugins['impreza_components'] ?? [] as $p ) {
+                    $plugin_violations[] = [
+                        'rule'     => 'impreza_component_installed',
+                        'severity' => 'warning',
+                        'detail'   => $p['name'] . ' (' . $p['slug'] . ') is nog ' . ( $p['active'] ? 'actief' : 'geïnstalleerd' ),
+                    ];
+                }
                 foreach ( $plugins['extra_plugins'] ?? [] as $p ) {
                     $plugin_violations[] = [
                         'rule'     => 'extra_plugin',
@@ -12813,6 +6816,23 @@ add_action( 'rest_api_init', function () {
                         'proposed_fix' => $il['proposed_fix'],
                     ];
                 }
+                foreach ( $db['impreza_leftover_posts'] ?? [] as $ip ) {
+                    $db_violations[] = [
+                        'rule'         => 'impreza_leftover_posts',
+                        'severity'     => 'warning',
+                        'detail'       => $ip['post_type'] . ' (' . $ip['label'] . ', ' . $ip['count'] . ' posts)'
+                                          . ( $ip['has_content'] ? ': bevat eigen inhoud van de site, controleer eerst of die is overgezet' : '' ),
+                        'proposed_fix' => $ip['proposed_fix'],
+                    ];
+                }
+                foreach ( $db['impreza_leftover_meta'] ?? [] as $im ) {
+                    $db_violations[] = [
+                        'rule'         => 'impreza_leftover_meta',
+                        'severity'     => 'warning',
+                        'detail'       => $im['label'] . ': ' . $im['count'] . ' postmeta-rij(en) in ' . $im['keys'] . ' key(s), o.a. ' . implode( ', ', $im['examples'] ),
+                        'proposed_fix' => $im['proposed_fix'],
+                    ];
+                }
                 foreach ( $db['orphaned_meta'] ?? [] as $om ) {
                     $entry = [
                         'rule'     => 'orphaned_plugin_meta',
@@ -12836,31 +6856,6 @@ add_action( 'rest_api_init', function () {
                 'error'           => $db['_error'] ?? null,
             ];
 
-            // 9. CSS unused + prefix check
-            $css = $call( 'css/unused' );
-            $css_violations = [];
-            if ( ! isset( $css['_error'] ) ) {
-                foreach ( $css['unused'] ?? [] as $u ) {
-                    $css_violations[] = [
-                        'rule'     => 'unused_css_class',
-                        'severity' => $u['severity'] ?? 'warning',
-                        'detail'   => '.' . $u['class'] . ' (regel ' . ( $u['line'] ?? '?' ) . ')',
-                    ];
-                }
-                foreach ( $css['wrong_prefix'] ?? [] as $wp ) {
-                    $css_violations[] = [
-                        'rule'     => 'wrong_css_prefix',
-                        'severity' => $severity_map['wrong_css_prefix'] ?? 'warning',
-                        'detail'   => $wp['detail'] ?? '',
-                    ];
-                }
-            }
-            $categories['css'] = [
-                'violation_count' => count( $css_violations ),
-                'violations'      => $css_violations,
-                'error'           => $css['_error'] ?? null,
-            ];
-
             // 10. Nav menu validate
             $nav = $call( 'nav/validate' );
             $nav_violations = [];
@@ -12872,22 +6867,6 @@ add_action( 'rest_api_init', function () {
                         'detail'   => $u['detail'] ?? '',
                     ];
                 }
-                foreach ( $nav['broken_references'] ?? [] as $b ) {
-                    $nav_violations[] = [
-                        'rule'     => 'broken_menu_reference',
-                        'severity' => 'error',
-                        'post_id'  => $b['post_id'] ?? null,
-                        'detail'   => $b['detail'] ?? '',
-                    ];
-                }
-                foreach ( $nav['naming_issues'] ?? [] as $n ) {
-                    $rule = $n['rule'] ?? 'invalid_menu_name';
-                    $nav_violations[] = [
-                        'rule'     => $rule,
-                        'severity' => $severity_map[ $rule ] ?? 'warning',
-                        'detail'   => $n['detail'] ?? '',
-                    ];
-                }
                 foreach ( $nav['link_issues'] ?? [] as $l ) {
                     $nav_violations[] = [
                         'rule'     => 'external_link_no_target_blank',
@@ -12895,102 +6874,11 @@ add_action( 'rest_api_init', function () {
                         'detail'   => $l['detail'] ?? '',
                     ];
                 }
-                foreach ( $nav['page_issues'] ?? [] as $p ) {
-                    $rule = $p['rule'] ?? 'page_not_in_menu';
-                    $nav_violations[] = [
-                        'rule'     => $rule,
-                        'severity' => $severity_map[ $rule ] ?? 'observation',
-                        'detail'   => $p['detail'] ?? '',
-                    ];
-                }
             }
             $categories['nav'] = [
                 'violation_count' => count( $nav_violations ),
                 'violations'      => $nav_violations,
                 'error'           => $nav['_error'] ?? null,
-            ];
-
-            // 11. WPB modules validate
-            $wpb_mod = $call( 'wpb/modules/validate' );
-            $wpb_mod_violations = [];
-            if ( ! isset( $wpb_mod['_error'] ) ) {
-                foreach ( $wpb_mod['violations'] ?? [] as $v ) {
-                    $rule  = $v['rule'] ?? 'wpb_module_active';
-                    $entry = [
-                        'rule'     => $rule,
-                        'severity' => $severity_map[ $rule ] ?? 'critical',
-                        'post_id'  => $v['post_id'] ?? null,
-                        'detail'   => $v['detail'] ?? '',
-                    ];
-                    if ( isset( $v['proposed_fix'] ) ) $entry['proposed_fix'] = $v['proposed_fix'];
-                    $wpb_mod_violations[] = $entry;
-                }
-            }
-            $categories['wpb_modules'] = [
-                'violation_count' => count( $wpb_mod_violations ),
-                'violations'      => $wpb_mod_violations,
-                'error'           => $wpb_mod['_error'] ?? null,
-            ];
-
-            // 12. Theme breakpoints
-            $theme_bp = $call( 'theme/breakpoints' );
-            $theme_bp_violations = [];
-            if ( ! isset( $theme_bp['_error'] ) ) {
-                foreach ( $theme_bp['issues'] ?? [] as $v ) {
-                    $rule = $v['rule'] ?? 'unknown';
-                    $sev  = $severity_map[ $rule ] ?? 'warning';
-                    $theme_bp_violations[] = [
-                        'rule'     => $rule,
-                        'severity' => $sev,
-                        'detail'   => $v['detail'] ?? '',
-                    ];
-                }
-            }
-            $categories['theme_breakpoints'] = [
-                'violation_count' => count( $theme_bp_violations ),
-                'violations'      => $theme_bp_violations,
-                'error'           => $theme_bp['_error'] ?? null,
-            ];
-
-            // 13. Widgets validate
-            $widgets = $call( 'widgets/validate' );
-            $widget_violations = [];
-            if ( ! isset( $widgets['_error'] ) ) {
-                foreach ( $widgets['violations'] ?? [] as $v ) {
-                    $rule = $v['rule'] ?? 'unknown';
-                    $sev  = $severity_map[ $rule ] ?? 'error';
-                    $widget_violations[] = [
-                        'rule'     => $rule,
-                        'severity' => $sev,
-                        'post_id'  => $v['post_id'] ?? null,
-                        'detail'   => $v['detail'] ?? '',
-                    ];
-                }
-            }
-            $categories['widgets'] = [
-                'violation_count' => count( $widget_violations ),
-                'violations'      => $widget_violations,
-                'error'           => $widgets['_error'] ?? null,
-            ];
-
-            // 14. WPB templates validate
-            $wpb_tpl = $call( 'wpb/templates/validate' );
-            $wpb_tpl_violations = [];
-            if ( ! isset( $wpb_tpl['_error'] ) ) {
-                foreach ( $wpb_tpl['violations'] ?? [] as $v ) {
-                    $rule = $v['rule'] ?? 'unknown';
-                    $sev  = $severity_map[ $rule ] ?? 'warning';
-                    $wpb_tpl_violations[] = [
-                        'rule'     => $rule,
-                        'severity' => $sev,
-                        'detail'   => $v['detail'] ?? '',
-                    ];
-                }
-            }
-            $categories['wpb_templates'] = [
-                'violation_count' => count( $wpb_tpl_violations ),
-                'violations'      => $wpb_tpl_violations,
-                'error'           => $wpb_tpl['_error'] ?? null,
             ];
 
             // 15. Taxonomy validate
@@ -13013,27 +6901,6 @@ add_action( 'rest_api_init', function () {
                 'violation_count' => count( $tax_violations ),
                 'violations'      => $tax_violations,
                 'error'           => $tax['_error'] ?? null,
-            ];
-
-            // 16. Header config validate
-            $hdr_val        = $call( 'header/validate' );
-            $hdr_violations = [];
-            if ( ! isset( $hdr_val['_error'] ) ) {
-                foreach ( array_merge( $hdr_val['violations'] ?? [], $hdr_val['observations'] ?? [] ) as $v ) {
-                    $rule = $v['rule'] ?? 'unknown';
-                    $sev  = $severity_map[ $rule ] ?? 'observation';
-                    $hdr_violations[] = [
-                        'rule'     => $rule,
-                        'severity' => $sev,
-                        'post_id'  => $v['post_id'] ?? null,
-                        'detail'   => $v['detail'] ?? '',
-                    ];
-                }
-            }
-            $categories['header_config'] = [
-                'violation_count' => count( $hdr_violations ),
-                'violations'      => $hdr_violations,
-                'error'           => $hdr_val['_error'] ?? null,
             ];
 
             // 17. ACF field group validate (alle groups)
@@ -13064,46 +6931,33 @@ add_action( 'rest_api_init', function () {
             $meta_violations = [];
             if ( ! isset( $meta_val['_error'] ) ) {
                 foreach ( $meta_val['orphaned'] ?? [] as $m ) {
-                    $rule = $m['in_templates'] ? 'orphaned_meta_in_templates' : 'orphaned_meta';
-                    $sev  = $severity_map[ $rule ] ?? 'warning';
-                    $entry = [
-                        'rule'     => $rule,
-                        'severity' => $sev,
-                        'detail'   => $m['meta_key'] . ' (' . $m['rows'] . ' rijen' . ( $m['in_templates'] ? ', gevonden in templates' : '' ) . ')',
-                    ];
-                    if ( ! $m['in_templates'] ) {
-                        $entry['proposed_fix'] = [
-                            'fixable'   => true,
-                            'action'    => 'delete_orphaned_meta',
-                            'meta_key'  => $m['meta_key'],
-                            'rows'      => (int) $m['rows'],
-                        ];
-                    }
-                    $meta_violations[] = $entry;
-                }
-
-                // Meta-key wijst naar een bestaand veld, maar hoort niet bij dat veld
-                foreach ( $meta_val['mismatched'] ?? [] as $m ) {
-                    $rule = $m['in_templates']
-                        ? 'orphaned_meta_slug_mismatch_in_templates'
-                        : 'orphaned_meta_slug_mismatch';
-                    $sev   = $severity_map[ $rule ] ?? 'warning';
-                    $entry = [
-                        'rule'     => $rule,
-                        'severity' => $sev,
-                        'detail'   => $m['meta_key'] . ' verwijst naar ' . $m['field_key']
-                            . ' (veld "' . $m['expected_slug'] . '"), ' . $m['rows'] . ' rijen'
-                            . ( $m['in_templates'] ? ', gevonden in templates' : '' ),
-                    ];
-                    if ( ! $m['in_templates'] ) {
-                        $entry['proposed_fix'] = [
+                    $meta_violations[] = [
+                        'rule'         => 'orphaned_meta',
+                        'severity'     => $severity_map['orphaned_meta'] ?? 'warning',
+                        'detail'       => $m['meta_key'] . ' (' . $m['rows'] . ' rijen)',
+                        'proposed_fix' => [
                             'fixable'  => true,
                             'action'   => 'delete_orphaned_meta',
                             'meta_key' => $m['meta_key'],
                             'rows'     => (int) $m['rows'],
-                        ];
-                    }
-                    $meta_violations[] = $entry;
+                        ],
+                    ];
+                }
+
+                // Meta-key wijst naar een bestaand veld, maar hoort niet bij dat veld
+                foreach ( $meta_val['mismatched'] ?? [] as $m ) {
+                    $meta_violations[] = [
+                        'rule'         => 'orphaned_meta_slug_mismatch',
+                        'severity'     => $severity_map['orphaned_meta_slug_mismatch'] ?? 'warning',
+                        'detail'       => $m['meta_key'] . ' verwijst naar ' . $m['field_key']
+                            . ' (veld "' . $m['expected_slug'] . '"), ' . $m['rows'] . ' rijen',
+                        'proposed_fix' => [
+                            'fixable'  => true,
+                            'action'   => 'delete_orphaned_meta',
+                            'meta_key' => $m['meta_key'],
+                            'rows'     => (int) $m['rows'],
+                        ],
+                    ];
                 }
 
                 // Verouderde field key referentie terwijl het veld met deze slug nog bestaat
@@ -13150,344 +7004,38 @@ add_action( 'rest_api_init', function () {
                 'error'           => $opt_val['_error'] ?? null,
             ];
 
-            // ── 20. naming/validate ──────────────────────────────────────
-            $naming_val = $call( 'naming/validate' );
-            $naming_violations = [];
-            if ( ! empty( $naming_val['violations'] ) ) {
-                foreach ( $naming_val['violations'] as $nv ) {
-                    $naming_violations[] = [
-                        'rule'     => $nv['rule'],
-                        'post_id'  => $nv['post_id'] ?? 0,
-                        'severity' => $severity_map[ $nv['rule'] ] ?? 'warning',
-                        'detail'   => $nv['detail'] ?? '',
-                    ];
-                }
-            }
-            $categories['naming'] = [
-                'violation_count' => count( $naming_violations ),
-                'violations'      => $naming_violations,
-                'error'           => $naming_val['_error'] ?? null,
-            ];
-
-            // ── 21. options/config/validate ──────────────────────────────
-            $optcfg_val = $call( 'options/config/validate' );
-            $optcfg_violations = [];
-            if ( ! empty( $optcfg_val['violations'] ) ) {
-                foreach ( $optcfg_val['violations'] as $ov ) {
-                    $optcfg_violations[] = [
-                        'rule'     => $ov['rule'],
-                        'post_id'  => $ov['post_id'] ?? 0,
-                        'severity' => $severity_map[ $ov['rule'] ] ?? 'warning',
-                        'detail'   => $ov['detail'] ?? '',
-                    ];
-                }
-            }
-            $categories['options_config'] = [
-                'violation_count' => count( $optcfg_violations ),
-                'violations'      => $optcfg_violations,
-                'error'           => $optcfg_val['_error'] ?? null,
-            ];
-
-            // ── 22. acf/validate/slugs ───────────────────────────────────
-            $slugs_val = $call( 'acf/validate/slugs' );
-            $slugs_violations = [];
-            if ( ! empty( $slugs_val['issues'] ) ) {
-                foreach ( $slugs_val['issues'] as $sv ) {
-                    $rule = $sv['rule'] ?? 'unknown';
-                    $slugs_violations[] = [
-                        'rule'     => $rule,
-                        'post_id'  => $sv['field_group_id'] ?? 0,
-                        'severity' => $severity_map[ $rule ] ?? 'warning',
-                        'detail'   => ( $sv['field_group_title'] ?? '' ) . ': "' . ( $sv['field_slug'] ?? '' ) . '" — ' . ( $sv['detail'] ?? '' ),
-                    ];
-                }
-            }
-            $categories['acf_slugs'] = [
-                'violation_count' => count( $slugs_violations ),
-                'violations'      => $slugs_violations,
-                'error'           => $slugs_val['_error'] ?? null,
-            ];
-
-            // ── 23. acf/validate/locations ────────────────────────────
-            $loc_val = $call( 'acf/validate/locations' );
-            $loc_violations = [];
-            if ( ! empty( $loc_val['violations'] ) ) {
-                foreach ( $loc_val['violations'] as $lv ) {
-                    $rule = $lv['rule'] ?? 'unknown';
-                    $entry = [
-                        'rule'     => $rule,
-                        'post_id'  => $lv['post_id'] ?? 0,
-                        'severity' => $severity_map[ $rule ] ?? 'warning',
-                        'detail'   => $lv['detail'] ?? '',
-                    ];
-                    if ( isset( $lv['redundant'] ) ) {
-                        $entry['redundant']   = $lv['redundant'];
-                        $entry['field_count'] = $lv['field_count'] ?? 0;
-                        if ( ! empty( $lv['covered_by'] ) ) {
-                            $entry['covered_by'] = $lv['covered_by'];
-                        }
-                    }
-                    if ( isset( $lv['proposed_fix'] ) ) $entry['proposed_fix'] = $lv['proposed_fix'];
-                    $loc_violations[] = $entry;
-                }
-            }
-            $categories['acf_locations'] = [
-                'violation_count' => count( $loc_violations ),
-                'violations'      => $loc_violations,
-                'error'           => $loc_val['_error'] ?? null,
-            ];
-
-            // ── 24. Theme check: Aspera child actief? ─────────────────
+            // ── 24. Theme check: alleen het actieve maatwerkthema ─────
+            // Toegestaan: het actieve thema en zijn parent. Impreza en child themes
+            // daarvan worden altijd gemeld, ook als ze nog actief zijn.
             $theme_violations = [];
-            $stylesheet = get_stylesheet();
-            $theme_name = wp_get_theme()->get( 'Name' );
-            $is_aspera  = ( stripos( $stylesheet, 'aspera' ) !== false )
-                       || ( stripos( $theme_name, 'aspera' ) !== false );
-            // Zonder Impreza draait de site op een eigen thema: Aspera Child
-            // en de framework-licentie zijn dan niet van toepassing.
-            if ( $has_impreza && ! $is_aspera ) {
-                $theme_violations[] = [
-                    'rule'     => 'wrong_active_theme',
-                    'severity' => 'observation',
-                    'detail'   => 'Actief thema: ' . $theme_name . ' (' . $stylesheet . ')',
-                ];
-            }
-            $license = $has_impreza ? aspera_impreza_license_state() : [ 'status' => 'n/a' ];
-            if ( $license['status'] === 'inactive' ) {
-                $theme_violations[] = [
-                    'rule'     => 'impreza_license_inactive',
-                    'severity' => 'critical',
-                    'detail'   => 'Framework licentie is niet geactiveerd',
-                ];
-
-            } elseif ( $license['status'] === 'dev' ) {
-                // Dev-activatie forceert maintenance_mode (about.php:135) en is
-                // daarmee alleen op een ontwikkelomgeving acceptabel.
-                $theme_violations[] = [
-                    'rule'     => 'impreza_license_dev_activated',
-                    'severity' => aspera_host_is_subdomain() ? 'observation' : 'warning',
-                    'detail'   => 'Licentie is als dev-licentie geactiveerd; het framework forceert maintenance mode',
-                ];
-            }
-            // Geinstalleerde thema's: alleen aspera/impreza toegestaan.
-            // Zonder Impreza: alleen het actieve thema en zijn parent.
-            $allowed_substrings = $has_impreza ? [ 'aspera', 'impreza' ] : [];
-            $allowed_slugs      = $has_impreza ? [] : array_unique( [ get_stylesheet(), get_template() ] );
+            $allowed_slugs    = array_unique( [ get_stylesheet(), get_template() ] );
             foreach ( wp_get_themes() as $installed_slug => $theme_obj ) {
-                $installed_name = $theme_obj->get( 'Name' );
-                $is_allowed = in_array( (string) $installed_slug, $allowed_slugs, true );
-                foreach ( $allowed_substrings as $needle ) {
-                    if ( stripos( $installed_slug, $needle ) !== false || stripos( $installed_name, $needle ) !== false ) {
-                        $is_allowed = true;
-                        break;
-                    }
-                }
-                if ( ! $is_allowed ) {
-                    $theme_violations[] = [
-                        'rule'     => 'unauthorized_installed_theme',
-                        'severity' => 'warning',
-                        'detail'   => 'Geinstalleerd thema "' . $installed_name . '" (' . $installed_slug . ') v' . $theme_obj->get( 'Version' ) . ' — niet toegestaan, verwijderen',
-                    ];
-                }
+                $installed_slug = (string) $installed_slug;
+                $is_active      = in_array( $installed_slug, $allowed_slugs, true );
+                $is_impreza     = strtolower( $installed_slug ) === 'impreza' || strtolower( (string) $theme_obj->get_template() ) === 'impreza';
+                if ( $is_active && ! $is_impreza ) continue;
+                $theme_violations[] = [
+                    'rule'     => 'unauthorized_installed_theme',
+                    'severity' => 'warning',
+                    'detail'   => 'Geinstalleerd thema "' . $theme_obj->get( 'Name' ) . '" (' . $installed_slug . ') v' . $theme_obj->get( 'Version' )
+                                  . ( $is_active ? ': nog in gebruik, vervangen door een maatwerkthema' : ': niet in gebruik, verwijderen' ),
+                ];
             }
-            // reCAPTCHA-keys in Impreza theme — alleen checken als er een form met reCAPTCHA bestaat
-            global $wpdb;
-            $form_with_recaptcha_count = (int) $wpdb->get_var(
-                "SELECT COUNT(*) FROM {$wpdb->posts}
-                 WHERE post_status = 'publish'
-                   AND post_content LIKE '%us_cform%'
-                   AND post_content LIKE '%reCAPTCHA%'"
-            );
-            // Alleen met Impreza: zonder het thema is usof_options_Impreza een restant
-            // (gemeld via impreza_leftover_options in db_tables), geen configuratie.
-            if ( $has_impreza && $form_with_recaptcha_count > 0 ) {
-                $usof_raw     = get_option( 'usof_options_Impreza', [] );
-                $usof_options = is_array( $usof_raw ) ? $usof_raw : ( is_string( $usof_raw ) ? maybe_unserialize( $usof_raw ) : [] );
-                if ( ! is_array( $usof_options ) ) { $usof_options = []; }
-                $site_key   = trim( (string) ( $usof_options['reCAPTCHA_site_key']   ?? '' ) );
-                $secret_key = trim( (string) ( $usof_options['reCAPTCHA_secret_key'] ?? '' ) );
-                if ( $site_key === '' ) {
-                    $theme_violations[] = [
-                        'rule'     => 'theme_recaptcha_site_key_missing',
-                        'severity' => 'critical',
-                        'detail'   => 'reCAPTCHA_site_key leeg in framework theme options (Theme Options > reCAPTCHA), terwijl ' . $form_with_recaptcha_count . ' formulier(en) reCAPTCHA gebruiken',
-                    ];
-                }
-                if ( $secret_key === '' ) {
-                    $theme_violations[] = [
-                        'rule'     => 'theme_recaptcha_secret_key_missing',
-                        'severity' => 'critical',
-                        'detail'   => 'reCAPTCHA_secret_key leeg in framework theme options (Theme Options > reCAPTCHA), terwijl ' . $form_with_recaptcha_count . ' formulier(en) reCAPTCHA gebruiken',
-                    ];
-                }
-            }
-            // Framework theme options (Theme Options > Advanced) — vaste standaard
-            $adv_raw  = get_option( 'usof_options_Impreza', [] );
-            $adv_opts = is_array( $adv_raw ) ? $adv_raw : ( is_string( $adv_raw ) ? maybe_unserialize( $adv_raw ) : [] );
-            if ( $has_impreza && is_array( $adv_opts ) && ! empty( $adv_opts ) ) {
 
-                // optimize_assets — moet aan staan (framework-default 1)
-                if ( ( $adv_opts['optimize_assets'] ?? 0 ) != 1 ) {
-                    $theme_violations[] = [
-                        'rule'     => 'theme_optimize_assets_disabled',
-                        'severity' => 'warning',
-                        'detail'   => 'optimize_assets staat uit in theme options — JS en CSS worden niet gebundeld en verkleind',
-                    ];
-
-                } elseif ( empty( $adv_opts['include_gfonts_css'] ) ) {
-                    // include_gfonts_css hangt onder optimize_assets (show_if in het
-                    // framework): zonder bundeling is de optie niet zichtbaar en
-                    // daarmee ook niet te beoordelen.
-                    $theme_violations[] = [
-                        'rule'     => 'theme_gfonts_merge_disabled',
-                        'severity' => 'warning',
-                        'detail'   => 'include_gfonts_css staat uit terwijl optimize_assets aan staat — Google Fonts CSS wordt als apart bestand geladen',
-                    ];
-                }
-
-                // enable_additional_settings — moet uit staan (afwijking van framework-default 1)
-                if ( ( $adv_opts['enable_additional_settings'] ?? 0 ) == 1 ) {
-                    $post_types = trim( (string) ( $adv_opts['additional_settings_post_types'] ?? '' ) );
-                    $theme_violations[] = [
-                        'rule'         => 'theme_additional_settings_enabled',
-                        'severity'     => 'warning',
-                        'detail'       => 'enable_additional_settings staat aan in theme options'
-                                          . ( $post_types !== '' ? ' voor post types: ' . $post_types : '' )
-                                          . ' — de Additional Settings metabox moet uit',
-                        'proposed_fix' => [
-                            'fixable'      => true,
-                            'action'       => 'set_theme_option',
-                            'theme_option' => 'enable_additional_settings',
-                            'before'       => '1',
-                            'after'        => '0',
-                            'description'  => 'enable_additional_settings op 0 zetten',
-                        ],
-                    ];
-                }
-
-                // schema_markup — moet aan staan (framework-default 1)
-                if ( ( $adv_opts['schema_markup'] ?? 0 ) != 1 ) {
-                    $theme_violations[] = [
-                        'rule'         => 'theme_schema_markup_disabled',
-                        'severity'     => 'warning',
-                        'detail'       => 'schema_markup staat uit in theme options — geen schema.org structured data in de output',
-                        'proposed_fix' => [
-                            'fixable'      => true,
-                            'action'       => 'set_theme_option',
-                            'theme_option' => 'schema_markup',
-                            'before'       => (string) ( $adv_opts['schema_markup'] ?? '' ),
-                            'after'        => '1',
-                            'description'  => 'schema_markup op 1 zetten',
-                        ],
-                    ];
-                }
-
-                // enable_sidebar_titlebar — hoort uit (framework-default 0).
-                // Loose vergelijking: het framework slaat deze switch als bool op,
-                // andere switches als int of string.
-                if ( ! empty( $adv_opts['enable_sidebar_titlebar'] ) ) {
-                    $sidebar_blocks = ! empty( $adv_opts['enable_page_blocks_for_sidebars'] );
-                    $theme_violations[] = [
-                        'rule'     => 'theme_sidebar_titlebar_enabled',
-                        'severity' => 'observation',
-                        'detail'   => 'enable_sidebar_titlebar staat aan in theme options — titlebar- en sidebar-instellingen worden per post type en per pagina toegevoegd'
-                                      . ( $sidebar_blocks ? ' (enable_page_blocks_for_sidebars staat eveneens aan)' : '' ),
-                    ];
-                }
+            // AI Engine schrijft bij elke themawijziging een log in de themamap; die
+            // is via de URL van het thema voor iedereen leesbaar.
+            foreach ( aspera_theme_mwai_logs() as $log_path ) {
+                $theme_violations[] = [
+                    'rule'         => 'theme_mwai_log_present',
+                    'severity'     => 'warning',
+                    'detail'       => basename( dirname( $log_path ) ) . '/mwai.log (' . size_format( (int) filesize( $log_path ) ) . ') staat in de themamap',
+                    'proposed_fix' => [ 'fixable' => true, 'action' => 'delete_theme_mwai_log' ],
+                ];
             }
 
             $categories['theme_check'] = [
                 'violation_count' => count( $theme_violations ),
                 'violations'      => $theme_violations,
-                'error'           => null,
-            ];
-
-            // ── 24b. Media-instellingen ──────────────────────────────────
-            // Framework (Theme Options) en WP core (Settings > Media) samen:
-            // beide bepalen hoeveel afgeleide bestanden elke upload oplevert.
-            $media_violations = [];
-
-            $media_raw  = get_option( 'usof_options_Impreza', [] );
-            $media_opts = is_array( $media_raw ) ? $media_raw : ( is_string( $media_raw ) ? maybe_unserialize( $media_raw ) : [] );
-            if ( is_array( $media_opts ) && ! empty( $media_opts ) ) {
-
-                // image_sizes_registered — img_size moet leeg zijn
-                $img_sizes = $media_opts['img_size'] ?? [];
-                if ( is_array( $img_sizes ) && ! empty( $img_sizes ) ) {
-                    $size_list = [];
-                    foreach ( $img_sizes as $sz ) {
-                        if ( ! is_array( $sz ) ) continue;
-                        $size_list[] = ( $sz['width'] ?? '?' ) . '×' . ( $sz['height'] ?? '?' )
-                                       . ( ! empty( $sz['crop'] ) ? ' (crop)' : '' );
-                    }
-                    $media_violations[] = [
-                        'rule'     => 'image_sizes_registered',
-                        'severity' => 'warning',
-                        'detail'   => 'img_size bevat ' . count( $img_sizes ) . ' registratie(s) — '
-                                      . implode( ', ', $size_list )
-                                      . ' — additional image sizes zijn verboden; elke registratie levert per upload een extra bestand in uploads/',
-                    ];
-                }
-
-                // big_image_threshold_wrong — moet exact "1600px" zijn
-                $threshold = (string) ( $media_opts['big_image_size_threshold'] ?? '' );
-                if ( $threshold !== '1600px' ) {
-                    $media_violations[] = [
-                        'rule'     => 'big_image_threshold_wrong',
-                        'severity' => 'warning',
-                        'detail'   => 'big_image_size_threshold="' . $threshold . '" (verwacht: "1600px")',
-                    ];
-                }
-
-                // delete_unused_images_disabled — moet aan staan
-                if ( ( $media_opts['delete_unused_images'] ?? 0 ) != 1 ) {
-                    $media_violations[] = [
-                        'rule'     => 'delete_unused_images_disabled',
-                        'severity' => 'warning',
-                        'detail'   => 'delete_unused_images staat uit — verwijderde afbeeldingen laten hun thumbnails achter in uploads/',
-                    ];
-                }
-            }
-
-            // wp_image_size_nonzero — alle zichtbare WP core image sizes moeten 0 zijn.
-            // medium_large_size_w blijft bewust buiten scope: die heeft geen UI-veld
-            // in Settings > Media en is dus niet door de beheerder op te lossen.
-            $wp_image_sizes = [
-                'thumbnail_size_w' => 'Thumbnail width',
-                'thumbnail_size_h' => 'Thumbnail height',
-                'medium_size_w'    => 'Medium max width',
-                'medium_size_h'    => 'Medium max height',
-                'large_size_w'     => 'Large max width',
-                'large_size_h'     => 'Large max height',
-            ];
-            $nonzero_sizes = [];
-            foreach ( $wp_image_sizes as $opt_key => $opt_label ) {
-                $opt_val = (int) get_option( $opt_key, 0 );
-                if ( $opt_val !== 0 ) {
-                    $nonzero_sizes[] = $opt_label . '=' . $opt_val;
-                }
-            }
-            if ( ! empty( $nonzero_sizes ) ) {
-                $media_violations[] = [
-                    'rule'     => 'wp_image_size_nonzero',
-                    'severity' => 'warning',
-                    'detail'   => implode( ', ', $nonzero_sizes )
-                                  . ' — alle image sizes in Settings > Media moeten 0 zijn; elk formaat levert per upload een extra bestand in uploads/',
-                ];
-            }
-
-            // wp_thumbnail_crop_enabled — crop moet uitgevinkt zijn
-            if ( ! empty( get_option( 'thumbnail_crop', '' ) ) ) {
-                $media_violations[] = [
-                    'rule'     => 'wp_thumbnail_crop_enabled',
-                    'severity' => 'warning',
-                    'detail'   => 'thumbnail_crop staat aan — "Crop thumbnail to exact dimensions" moet uitgevinkt zijn',
-                ];
-            }
-
-            $categories['media'] = [
-                'violation_count' => count( $media_violations ),
-                'violations'      => $media_violations,
                 'error'           => null,
             ];
 
@@ -13517,22 +7065,6 @@ add_action( 'rest_api_init', function () {
                     'rule'     => 'permalink_structure_invalid',
                     'severity' => 'critical',
                     'detail'   => 'permalink_structure="' . $permalink_structure . '" (toegestaan: "/%postname%/" of "/%category%/%postname%/")',
-                ];
-            }
-            $posts_per_page = (int) get_option( 'posts_per_page', 0 );
-            if ( $posts_per_page !== 12 ) {
-                $wp_settings_violations[] = [
-                    'rule'     => 'posts_per_page_invalid',
-                    'severity' => 'warning',
-                    'detail'   => 'posts_per_page=' . $posts_per_page . ' (verwacht: 12)',
-                ];
-            }
-            $posts_per_rss = (int) get_option( 'posts_per_rss', 0 );
-            if ( $posts_per_rss !== 12 ) {
-                $wp_settings_violations[] = [
-                    'rule'     => 'posts_per_rss_invalid',
-                    'severity' => 'warning',
-                    'detail'   => 'posts_per_rss=' . $posts_per_rss . ' (verwacht: 12)',
                 ];
             }
             $date_format_val = (string) get_option( 'date_format', '' );
@@ -13657,15 +7189,6 @@ add_action( 'rest_api_init', function () {
                         'severity' => 'critical',
                         'detail'   => 'show_on_front="page" maar page_on_front=' . $page_on_front . ( $front_post ? ' (status=' . $front_post->post_status . ')' : ' (pagina bestaat niet)' ),
                     ];
-                } else {
-                    $title_lc = strtolower( trim( $front_post->post_title ) );
-                    if ( ! in_array( $title_lc, [ 'home', 'homepage' ], true ) ) {
-                        $wp_settings_violations[] = [
-                            'rule'     => 'homepage_unexpected_title',
-                            'severity' => 'observation',
-                            'detail'   => 'Homepage-pagina (ID ' . $page_on_front . ') heeft titel "' . $front_post->post_title . '" (verwacht: "Home" of "Homepage")',
-                        ];
-                    }
                 }
             }
             $categories['wp_settings'] = [
@@ -14887,706 +8410,6 @@ add_action( 'rest_api_init', function () {
                 $report['errors'][] = 'Migratie afgebroken: ' . $e->getMessage();
                 return new WP_REST_Response( $report, 500 );
             }
-        },
-    ] );
-
-    /**
-     * POST /wp-json/aspera/v1/impreza/colors/migrate
-     * Vervangt Custom Global Color slug-referenties in Impreza theme options
-     * door directe kleurwaarden (hex, gradient, rgba) of thema-kleurrollen.
-     *
-     * Leest custom_colors uit usof_options_Impreza, bouwt een slug-naar-waarde mapping,
-     * en vervangt alle referenties in color_* keys. Resolvet ook slugs binnen gradients.
-     * Met prefer_roles=true worden waarden waar mogelijk vervangen door thema-kleurrollen
-     * (bijv. _content_link, _content_bg) in plaats van directe hex-waarden.
-     * Ondersteunt dry_run=true.
-     */
-    register_rest_route( 'aspera/v1', '/impreza/colors/migrate', [
-        'methods'             => 'POST',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function ( WP_REST_Request $req ) {
-
-            $dry_run       = filter_var( $req->get_param( 'dry_run' ), FILTER_VALIDATE_BOOLEAN );
-            $prefer_roles  = filter_var( $req->get_param( 'prefer_roles' ), FILTER_VALIDATE_BOOLEAN );
-            $option_name   = 'usof_options_Impreza';
-            $raw           = get_option( $option_name );
-
-            if ( ! is_array( $raw ) ) {
-                return new WP_Error( 'invalid_option', 'usof_options_Impreza is geen array.', [ 'status' => 500 ] );
-            }
-
-            $custom_colors = $raw['custom_colors'] ?? [];
-            if ( empty( $custom_colors ) || ! is_array( $custom_colors ) ) {
-                return new WP_Error( 'no_colors', 'Geen Custom Global Colors gevonden.', [ 'status' => 404 ] );
-            }
-
-            // Bouw slug → waarde mapping
-            $slug_map = [];
-            foreach ( $custom_colors as $cc ) {
-                $slug  = $cc['slug'] ?? '';
-                $color = $cc['color'] ?? '';
-                if ( $slug && $color ) {
-                    $slug_map[ $slug ] = $color;
-                }
-            }
-
-            // Bouw hex → thema-kleurrol mapping uit bestaande color_* top-level keys
-            // Prioriteit: content_ rollen eerst, dan alt_content_, dan footer_, dan header_
-            // Edge case: bij sites zonder directe hex-anchor verwijzen rollen onderling naar custom slugs.
-            // We voegen daarom óók hex-keyed entries toe via slug_map cascade (v2.0.0).
-            $role_map     = [];
-            $role_keying  = 'hex';
-            if ( $prefer_roles ) {
-                $priority   = [ 'color_content_', 'color_alt_content_', 'color_footer_', 'color_header_' ];
-                $slug_count = 0;
-                $hex_count  = 0;
-                foreach ( $priority as $prefix ) {
-                    foreach ( $raw as $key => $value ) {
-                        if ( strpos( $key, $prefix ) !== 0 ) continue;
-                        if ( ! is_string( $value ) || $value === '' ) continue;
-                        $role = '_' . substr( $key, 6 );
-                        if ( ! isset( $role_map[ $value ] ) ) {
-                            $role_map[ $value ] = $role;
-                        }
-                        // Auto-bootstrap: ook hex-entry toevoegen als waarde een custom slug is
-                        if ( isset( $slug_map[ $value ] ) ) {
-                            $slug_count++;
-                            $hex = $slug_map[ $value ];
-                            if ( ! isset( $role_map[ $hex ] ) ) {
-                                $role_map[ $hex ] = $role;
-                            }
-                        } else {
-                            $hex_count++;
-                        }
-                    }
-                }
-                $role_keying = ( $slug_count > $hex_count ) ? 'slug' : 'hex';
-            }
-
-            // Resolve functie: vervangt slugs door directe waarden
-            $resolve = function ( string $value ) use ( $slug_map ): ?string {
-                if ( $value === '' ) return null;
-
-                if ( isset( $slug_map[ $value ] ) ) {
-                    $resolved = $slug_map[ $value ];
-                    foreach ( $slug_map as $s => $v ) {
-                        $resolved = str_replace( $s, $v, $resolved );
-                    }
-                    return $resolved;
-                }
-
-                $changed = $value;
-                foreach ( $slug_map as $s => $v ) {
-                    $changed = str_replace( $s, $v, $changed );
-                }
-                return $changed !== $value ? $changed : null;
-            };
-
-            // Resolve met thema-kleurrollen: custom slug of hex → rol
-            $resolve_role = function ( string $value ) use ( $slug_map, $role_map ): ?string {
-                if ( $value === '' ) return null;
-
-                if ( isset( $slug_map[ $value ] ) ) {
-                    $hex = $slug_map[ $value ];
-                    if ( isset( $role_map[ $hex ] ) ) {
-                        return $role_map[ $hex ];
-                    }
-                    return $hex;
-                }
-
-                if ( isset( $role_map[ $value ] ) ) {
-                    return $role_map[ $value ];
-                }
-
-                return null;
-            };
-
-            $changes = [];
-
-            foreach ( $raw as $key => $value ) {
-                if ( strpos( $key, 'color_' ) !== 0 ) continue;
-                if ( ! is_string( $value ) || $value === '' ) continue;
-
-                $new_value = $resolve( $value );
-                if ( $new_value !== null && $new_value !== $value ) {
-                    $changes[] = [
-                        'key'  => $key,
-                        'from' => $value,
-                        'to'   => $new_value,
-                    ];
-                    if ( ! $dry_run ) {
-                        $raw[ $key ] = $new_value;
-                    }
-                }
-            }
-
-            // Buttons (array van button-stijlen met color_* properties)
-            $btn_resolve    = $prefer_roles ? $resolve_role : $resolve;
-            $button_changes = [];
-            if ( ! empty( $raw['buttons'] ) && is_array( $raw['buttons'] ) ) {
-                foreach ( $raw['buttons'] as $idx => &$button ) {
-                    if ( ! is_array( $button ) ) continue;
-                    foreach ( $button as $bk => $bv ) {
-                        if ( strpos( $bk, 'color_' ) !== 0 ) continue;
-                        if ( ! is_string( $bv ) || $bv === '' ) continue;
-
-                        $new_bv = $btn_resolve( $bv );
-                        if ( $new_bv !== null && $new_bv !== $bv ) {
-                            $button_changes[] = [
-                                'button' => $idx,
-                                'name'   => $button['name'] ?? '',
-                                'key'    => $bk,
-                                'from'   => $bv,
-                                'to'     => $new_bv,
-                            ];
-                            if ( ! $dry_run ) {
-                                $button[ $bk ] = $new_bv;
-                            }
-                        }
-                    }
-                }
-                unset( $button );
-            }
-
-            // Input fields (array van input-stijlen met color_* properties)
-            $input_changes = [];
-            if ( ! empty( $raw['input_fields'] ) && is_array( $raw['input_fields'] ) ) {
-                foreach ( $raw['input_fields'] as $idx => &$input ) {
-                    if ( ! is_array( $input ) ) continue;
-                    foreach ( $input as $ik => $iv ) {
-                        if ( strpos( $ik, 'color_' ) !== 0 ) continue;
-                        if ( ! is_string( $iv ) || $iv === '' ) continue;
-
-                        $new_iv = $btn_resolve( $iv );
-                        if ( $new_iv !== null && $new_iv !== $iv ) {
-                            $input_changes[] = [
-                                'input'  => $idx,
-                                'name'   => $input['name'] ?? '',
-                                'key'    => $ik,
-                                'from'   => $iv,
-                                'to'     => $new_iv,
-                            ];
-                            if ( ! $dry_run ) {
-                                $input[ $ik ] = $new_iv;
-                            }
-                        }
-                    }
-                }
-                unset( $input );
-            }
-
-            // Style schemes (usof_style_schemes_Impreza)
-            $schemes_name    = 'usof_style_schemes_Impreza';
-            $schemes_raw     = get_option( $schemes_name );
-            $scheme_changes  = [];
-
-            if ( is_array( $schemes_raw ) ) {
-                foreach ( $schemes_raw as $scheme_key => &$scheme ) {
-                    if ( ! is_array( $scheme ) ) continue;
-                    foreach ( $scheme as $sk => $sv ) {
-                        if ( strpos( $sk, 'color_' ) !== 0 ) continue;
-                        if ( ! is_string( $sv ) || $sv === '' ) continue;
-
-                        $new_sv = $resolve( $sv );
-                        if ( $new_sv !== null && $new_sv !== $sv ) {
-                            $scheme_changes[] = [
-                                'scheme' => $scheme_key,
-                                'key'    => $sk,
-                                'from'   => $sv,
-                                'to'     => $new_sv,
-                            ];
-                            if ( ! $dry_run ) {
-                                $scheme[ $sk ] = $new_sv;
-                            }
-                        }
-                    }
-                }
-                unset( $scheme );
-            }
-
-            $has_changes = ! empty( $changes ) || ! empty( $button_changes ) || ! empty( $input_changes ) || ! empty( $scheme_changes );
-
-            if ( ! $dry_run && $has_changes ) {
-                if ( ! empty( $changes ) || ! empty( $button_changes ) || ! empty( $input_changes ) ) {
-                    update_option( $option_name, $raw );
-                }
-                if ( ! empty( $scheme_changes ) ) {
-                    update_option( $schemes_name, $schemes_raw );
-                }
-            }
-
-            // ===== v2.0.0 scope-uitbreiding =====
-            // Optionele scopes: post_content, post_excerpt, postmeta, child_css
-            // Default: alleen theme_options/buttons/input_fields/style_schemes (backwards compatible)
-            $scope_param = $req->get_param( 'scope' );
-            if ( is_string( $scope_param ) && $scope_param !== '' ) {
-                $scope_param = array_map( 'trim', explode( ',', $scope_param ) );
-            }
-            if ( ! is_array( $scope_param ) ) $scope_param = [];
-            $scope_all       = in_array( 'all', $scope_param, true );
-            $do_post_content = $scope_all || in_array( 'post_content', $scope_param, true );
-            $do_post_excerpt = $scope_all || in_array( 'post_excerpt', $scope_param, true );
-            $do_postmeta     = $scope_all || in_array( 'postmeta',     $scope_param, true );
-            $do_child_css    = $scope_all || in_array( 'child_css',    $scope_param, true );
-
-            $post_content_changes = [];
-            $post_excerpt_changes = [];
-            $postmeta_changes     = [];
-            $postmeta_serialized  = [];
-            $child_css_changes    = [];
-
-            if ( $do_post_content || $do_post_excerpt || $do_postmeta || $do_child_css ) {
-                global $wpdb;
-
-                // slug → doelwaarde (rol bij prefer_roles, anders hex)
-                $target_for = [];
-                foreach ( $slug_map as $slug => $hex ) {
-                    if ( $prefer_roles && isset( $role_map[ $slug ] ) ) {
-                        $target_for[ $slug ] = $role_map[ $slug ];
-                    } elseif ( $prefer_roles && isset( $role_map[ $hex ] ) ) {
-                        $target_for[ $slug ] = $role_map[ $hex ];
-                    } else {
-                        $target_for[ $slug ] = $hex;
-                    }
-                }
-                // Lange slugs eerst (voorkomt _cc1 partial-match in _cc10)
-                uksort( $target_for, function ( $a, $b ) { return strlen( $b ) - strlen( $a ); } );
-
-                if ( $do_post_content ) {
-                    foreach ( $target_for as $slug => $target ) {
-                        $like = '%' . $wpdb->esc_like( $slug ) . '%';
-                        $rows = $wpdb->get_results( $wpdb->prepare(
-                            "SELECT post_type, COUNT(*) AS c FROM {$wpdb->posts}
-                             WHERE post_status='publish' AND post_content LIKE %s
-                             GROUP BY post_type", $like
-                        ) );
-                        $byType = [];
-                        foreach ( (array) $rows as $r ) $byType[ $r->post_type ] = (int) $r->c;
-                        if ( ! empty( $byType ) ) {
-                            $post_content_changes[] = [
-                                'slug'   => $slug,
-                                'target' => $target,
-                                'counts' => $byType,
-                            ];
-                            if ( ! $dry_run ) {
-                                $wpdb->query( $wpdb->prepare(
-                                    "UPDATE {$wpdb->posts} SET post_content = REPLACE(post_content, %s, %s)
-                                     WHERE post_status='publish' AND post_content LIKE %s",
-                                    $slug, $target, $like
-                                ) );
-                                if ( strpos( $slug, '#_' ) === 0 ) {
-                                    $enc_slug = '%23' . substr( $slug, 1 );
-                                    $wpdb->query( $wpdb->prepare(
-                                        "UPDATE {$wpdb->posts} SET post_content = REPLACE(post_content, %s, %s)
-                                         WHERE post_status='publish' AND post_content LIKE %s",
-                                        $enc_slug, $target, '%' . $wpdb->esc_like( $enc_slug ) . '%'
-                                    ) );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if ( $do_post_excerpt ) {
-                    foreach ( $target_for as $slug => $target ) {
-                        $like  = '%' . $wpdb->esc_like( $slug ) . '%';
-                        $count = (int) $wpdb->get_var( $wpdb->prepare(
-                            "SELECT COUNT(*) FROM {$wpdb->posts}
-                             WHERE post_status='publish' AND post_excerpt LIKE %s", $like
-                        ) );
-                        if ( $count > 0 ) {
-                            $post_excerpt_changes[] = [
-                                'slug'   => $slug,
-                                'target' => $target,
-                                'count'  => $count,
-                            ];
-                            if ( ! $dry_run ) {
-                                $wpdb->query( $wpdb->prepare(
-                                    "UPDATE {$wpdb->posts} SET post_excerpt = REPLACE(post_excerpt, %s, %s)
-                                     WHERE post_status='publish' AND post_excerpt LIKE %s",
-                                    $slug, $target, $like
-                                ) );
-                            }
-                        }
-                    }
-                }
-
-                if ( $do_postmeta ) {
-                    foreach ( $target_for as $slug => $target ) {
-                        $like = '%' . $wpdb->esc_like( $slug ) . '%';
-                        $rows = $wpdb->get_results( $wpdb->prepare(
-                            "SELECT meta_id, meta_value FROM {$wpdb->postmeta} WHERE meta_value LIKE %s LIMIT 500",
-                            $like
-                        ) );
-                        $plain = []; $skipped = [];
-                        $sig   = '/(s:\d+:"|a:\d+:\{)/';
-                        foreach ( (array) $rows as $r ) {
-                            if ( preg_match( $sig, (string) $r->meta_value ) ) {
-                                $skipped[] = (int) $r->meta_id;
-                            } else {
-                                $plain[] = (int) $r->meta_id;
-                            }
-                        }
-                        if ( $plain ) {
-                            $postmeta_changes[] = [
-                                'slug'   => $slug,
-                                'target' => $target,
-                                'count'  => count( $plain ),
-                            ];
-                            if ( ! $dry_run ) {
-                                $ids = implode( ',', array_map( 'intval', $plain ) );
-                                $wpdb->query( $wpdb->prepare(
-                                    "UPDATE {$wpdb->postmeta} SET meta_value = REPLACE(meta_value, %s, %s)
-                                     WHERE meta_id IN ($ids)",
-                                    $slug, $target
-                                ) );
-                            }
-                        }
-                        if ( $skipped ) {
-                            $postmeta_serialized[] = [
-                                'slug'     => $slug,
-                                'meta_ids' => $skipped,
-                            ];
-                        }
-                    }
-                }
-
-                if ( $do_child_css ) {
-                    $theme_dir = get_stylesheet_directory();
-                    foreach ( [ 'style.css', 'custom.css' ] as $file ) {
-                        $path = $theme_dir . '/' . $file;
-                        if ( ! file_exists( $path ) ) continue;
-                        $content  = (string) file_get_contents( $path );
-                        $original = $content;
-                        $hits_for_file = [];
-                        foreach ( $target_for as $slug => $target ) {
-                            $old_var = 'var(--color-' . ltrim( $slug, '_' ) . ')';
-                            $new_var = 'var(--color-' . ltrim( $target, '_' ) . ')';
-                            $count   = substr_count( $content, $old_var );
-                            if ( $count > 0 ) {
-                                $hits_for_file[] = [
-                                    'slug'   => $slug,
-                                    'target' => $target,
-                                    'count'  => $count,
-                                ];
-                                $content = str_replace( $old_var, $new_var, $content );
-                            }
-                        }
-                        if ( $hits_for_file ) {
-                            $child_css_changes[ $file ] = $hits_for_file;
-                            if ( ! $dry_run && $content !== $original && is_writable( $path ) ) {
-                                file_put_contents( $path, $content );
-                            }
-                        }
-                    }
-                }
-            }
-            // ===== /v2.0.0 scope-uitbreiding =====
-
-            // Verwijder custom_colors array als alle referenties zijn gemigreerd
-            $remove_colors  = filter_var( $req->get_param( 'remove_custom_colors' ), FILTER_VALIDATE_BOOLEAN );
-            $colors_removed = false;
-            $blocking_refs  = [];
-            if ( $remove_colors ) {
-                $still_pending = ! empty( $changes ) || ! empty( $button_changes ) || ! empty( $input_changes ) || ! empty( $scheme_changes );
-                if ( $still_pending ) {
-                    return new WP_Error(
-                        'pending_migrations',
-                        'Er zijn nog onverwerkte kleurverwijzingen. Voer eerst de migratie uit zonder remove_custom_colors.',
-                        [ 'status' => 409 ]
-                    );
-                }
-
-                // Check post_content op custom color slug referenties
-                global $wpdb;
-                foreach ( $slug_map as $slug => $color ) {
-                    $esc_slug = $wpdb->esc_like( $slug ) . '%';
-                    $found = $wpdb->get_results( $wpdb->prepare(
-                        "SELECT ID, post_title, post_type FROM {$wpdb->posts}
-                         WHERE post_status = 'publish'
-                         AND post_content LIKE %s
-                         LIMIT 5",
-                        '%' . $esc_slug
-                    ) );
-                    foreach ( $found as $row ) {
-                        $blocking_refs[] = [
-                            'slug'      => $slug,
-                            'source'    => 'post_content',
-                            'post_id'   => (int) $row->ID,
-                            'post_type' => $row->post_type,
-                            'title'     => $row->post_title,
-                        ];
-                    }
-
-                    // Check postmeta
-                    $meta_count = (int) $wpdb->get_var( $wpdb->prepare(
-                        "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_value LIKE %s",
-                        '%' . $esc_slug
-                    ) );
-                    if ( $meta_count > 0 ) {
-                        $blocking_refs[] = [
-                            'slug'   => $slug,
-                            'source' => 'postmeta',
-                            'count'  => $meta_count,
-                        ];
-                    }
-                }
-
-                // Check child theme CSS bestanden
-                $theme_dir = get_stylesheet_directory();
-                foreach ( [ 'style.css', 'custom.css' ] as $css_file ) {
-                    $css_path = $theme_dir . '/' . $css_file;
-                    $css_content = aspera_read_css_cached( $css_path );
-                    if ( $css_content === '' ) continue;
-                    foreach ( $slug_map as $slug => $color ) {
-                        $css_var = 'var(--color-' . ltrim( $slug, '_' ) . ')';
-                        if ( strpos( $css_content, $css_var ) !== false ) {
-                            $blocking_refs[] = [
-                                'slug'   => $slug,
-                                'source' => $css_file,
-                                'var'    => $css_var,
-                            ];
-                        }
-                    }
-                }
-
-                if ( ! empty( $blocking_refs ) ) {
-                    if ( ! $dry_run ) {
-                        return new WP_Error(
-                            'refs_in_use',
-                            'Custom color slugs worden nog gebruikt buiten theme options. Verwijdering geblokkeerd.',
-                            [ 'status' => 409, 'blocking_refs' => $blocking_refs ]
-                        );
-                    }
-                } elseif ( ! $dry_run ) {
-                    $raw_fresh = get_option( $option_name );
-                    $raw_fresh['custom_colors'] = [];
-                    update_option( $option_name, $raw_fresh );
-                    $colors_removed = true;
-                }
-            }
-
-            $response = [
-                'dry_run'        => $dry_run,
-                'prefer_roles'   => $prefer_roles,
-                'slug_map'       => $slug_map,
-                'theme_options'  => $changes,
-                'buttons'        => $button_changes,
-                'input_fields'   => $input_changes,
-                'style_schemes'  => $scheme_changes,
-                'totals'         => [
-                    'theme_options' => count( $changes ),
-                    'buttons'       => count( $button_changes ),
-                    'input_fields'  => count( $input_changes ),
-                    'style_schemes' => count( $scheme_changes ),
-                ],
-            ];
-            if ( $do_post_content || $do_post_excerpt || $do_postmeta || $do_child_css ) {
-                $response['post_content']        = $post_content_changes;
-                $response['post_excerpt']        = $post_excerpt_changes;
-                $response['postmeta']            = $postmeta_changes;
-                $response['postmeta_serialized'] = $postmeta_serialized;
-                $response['child_css']           = $child_css_changes;
-                $response['scope_applied']       = array_values( array_filter( [
-                    $do_post_content ? 'post_content' : null,
-                    $do_post_excerpt ? 'post_excerpt' : null,
-                    $do_postmeta     ? 'postmeta'     : null,
-                    $do_child_css    ? 'child_css'    : null,
-                ] ) );
-            }
-            if ( $prefer_roles ) {
-                $response['role_map']    = $role_map;
-                $response['role_keying'] = $role_keying;
-            }
-            if ( $remove_colors ) {
-                $response['custom_colors_removed'] = $colors_removed;
-                $response['safe']                  = empty( $blocking_refs );
-                if ( ! empty( $blocking_refs ) ) {
-                    $response['blocking_refs'] = $blocking_refs;
-                }
-            }
-            return $response;
-        },
-    ] );
-
-    /**
-     * GET /wp-json/aspera/v1/impreza/colors/inventory
-     * Lichtgewicht inventarisatie voor de /aspera-analysisapi-colors skill (v2.0.0).
-     * Levert custom_colors + scope-counts + role_map_proposal + child_css presence
-     * in één response, zodat de skill geen wp_get_option op usof_options_Impreza
-     * en geen losse SQL counts meer hoeft te doen.
-     */
-    register_rest_route( 'aspera/v1', '/impreza/colors/inventory', [
-        'methods'             => 'GET',
-        'permission_callback' => 'aspera_check_key',
-        'callback'            => function () {
-            global $wpdb;
-
-            $option_name = 'usof_options_Impreza';
-            $raw         = get_option( $option_name );
-            if ( ! is_array( $raw ) ) {
-                return new WP_Error( 'invalid_option', 'usof_options_Impreza is geen array.', [ 'status' => 500 ] );
-            }
-
-            $custom_colors = $raw['custom_colors'] ?? [];
-            $colors_out    = [];
-            $slug_map      = [];
-            foreach ( (array) $custom_colors as $cc ) {
-                $slug  = $cc['slug']  ?? '';
-                $color = $cc['color'] ?? '';
-                if ( ! $slug || ! $color ) continue;
-                $colors_out[]        = [
-                    'slug'     => $slug,
-                    'hex'      => $color,
-                    'name'     => $cc['name'] ?? $slug,
-                    'gradient' => ( strpos( $color, 'gradient' ) !== false ) ? $color : null,
-                ];
-                $slug_map[ $slug ] = $color;
-            }
-
-            // Bouw role_map proposal (zelfde priority als /migrate)
-            $role_map    = [];
-            $slug_count  = 0;
-            $hex_count   = 0;
-            $priority    = [ 'color_content_', 'color_alt_content_', 'color_footer_', 'color_header_' ];
-            foreach ( $priority as $prefix ) {
-                foreach ( $raw as $key => $value ) {
-                    if ( strpos( $key, $prefix ) !== 0 ) continue;
-                    if ( ! is_string( $value ) || $value === '' ) continue;
-                    $role = '_' . substr( $key, 6 );
-                    if ( ! isset( $role_map[ $value ] ) ) {
-                        $role_map[ $value ] = $role;
-                    }
-                    if ( isset( $slug_map[ $value ] ) ) {
-                        $slug_count++;
-                        $hex = $slug_map[ $value ];
-                        if ( ! isset( $role_map[ $hex ] ) ) {
-                            $role_map[ $hex ] = $role;
-                        }
-                    } else {
-                        $hex_count++;
-                    }
-                }
-            }
-            $role_keying = ( $slug_count > $hex_count ) ? 'slug' : 'hex';
-
-            // Filter role_map_proposal naar alleen slug → rol (de mapping die de skill nodig heeft)
-            $proposal = [];
-            foreach ( $slug_map as $slug => $hex ) {
-                if ( isset( $role_map[ $slug ] ) ) {
-                    $proposal[ $slug ] = $role_map[ $slug ];
-                } elseif ( isset( $role_map[ $hex ] ) ) {
-                    $proposal[ $slug ] = $role_map[ $hex ];
-                }
-            }
-
-            // Theme-options scope: tel hoe vaak elke slug voorkomt in color_*-keys
-            $theme_counts = [];
-            foreach ( $slug_map as $slug => $hex ) {
-                $count = 0;
-                foreach ( $raw as $key => $value ) {
-                    if ( strpos( $key, 'color_' ) !== 0 ) continue;
-                    if ( ! is_string( $value ) || $value === '' ) continue;
-                    if ( strpos( $value, $slug ) !== false ) $count++;
-                }
-                $theme_counts[ $slug ] = $count;
-            }
-
-            // Buttons & input_fields counts
-            $count_in_array = function ( $arr, $slug ) {
-                if ( ! is_array( $arr ) ) return 0;
-                $n = 0;
-                foreach ( $arr as $row ) {
-                    if ( ! is_array( $row ) ) continue;
-                    foreach ( $row as $k => $v ) {
-                        if ( strpos( (string) $k, 'color_' ) !== 0 ) continue;
-                        if ( ! is_string( $v ) ) continue;
-                        if ( strpos( $v, $slug ) !== false ) $n++;
-                    }
-                }
-                return $n;
-            };
-
-            $button_counts = [];
-            $input_counts  = [];
-            foreach ( $slug_map as $slug => $hex ) {
-                $button_counts[ $slug ] = $count_in_array( $raw['buttons']      ?? [], $slug );
-                $input_counts[ $slug ]  = $count_in_array( $raw['input_fields'] ?? [], $slug );
-            }
-
-            // post_content + post_excerpt counts per post_type
-            $post_content_counts = [];
-            $post_excerpt_counts = [];
-            $postmeta_counts     = [];
-            foreach ( $slug_map as $slug => $hex ) {
-                $like = '%' . $wpdb->esc_like( $slug ) . '%';
-
-                $rows = $wpdb->get_results( $wpdb->prepare(
-                    "SELECT post_type, COUNT(*) AS c FROM {$wpdb->posts}
-                     WHERE post_status='publish' AND post_content LIKE %s
-                     GROUP BY post_type", $like
-                ) );
-                $byType = [];
-                foreach ( (array) $rows as $r ) $byType[ $r->post_type ] = (int) $r->c;
-                $post_content_counts[ $slug ] = $byType;
-
-                $rowsX = $wpdb->get_results( $wpdb->prepare(
-                    "SELECT post_type, COUNT(*) AS c FROM {$wpdb->posts}
-                     WHERE post_status='publish' AND post_excerpt LIKE %s
-                     GROUP BY post_type", $like
-                ) );
-                $byTypeX = [];
-                foreach ( (array) $rowsX as $r ) $byTypeX[ $r->post_type ] = (int) $r->c;
-                $post_excerpt_counts[ $slug ] = $byTypeX;
-
-                $postmeta_counts[ $slug ] = (int) $wpdb->get_var( $wpdb->prepare(
-                    "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_value LIKE %s", $like
-                ) );
-            }
-
-            // Child theme CSS presence
-            $css_status = [];
-            $theme_dir  = get_stylesheet_directory();
-            foreach ( [ 'style.css', 'custom.css' ] as $file ) {
-                $path = $theme_dir . '/' . $file;
-                if ( ! file_exists( $path ) ) {
-                    $css_status[ $file ] = null;
-                    continue;
-                }
-                $content = aspera_read_css_cached( $path );
-                $hits    = [];
-                foreach ( $slug_map as $slug => $hex ) {
-                    $css_var = 'var(--color-' . ltrim( $slug, '_' ) . ')';
-                    $hits[ $slug ] = substr_count( $content, $css_var );
-                }
-                $css_status[ $file ] = $hits;
-            }
-
-            // Plugin-versie + active stylesheet voor de skill
-            $plugin_version = defined( 'ASPERA_ANALYSIS_API_VERSION' ) ? ASPERA_ANALYSIS_API_VERSION : null;
-            if ( ! $plugin_version ) {
-                $plugin_data    = function_exists( 'get_file_data' )
-                    ? get_file_data( __FILE__, [ 'Version' => 'Version' ] )
-                    : [];
-                $plugin_version = $plugin_data['Version'] ?? null;
-            }
-
-            return [
-                'plugin_version'       => $plugin_version,
-                'active_stylesheet'    => get_stylesheet(),
-                'custom_colors'        => $colors_out,
-                'role_keying'          => $role_keying,
-                'role_map_proposal'    => $proposal,
-                'scope_counts'         => [
-                    'theme_options' => $theme_counts,
-                    'buttons'       => $button_counts,
-                    'input_fields'  => $input_counts,
-                    'post_content'  => $post_content_counts,
-                    'post_excerpt'  => $post_excerpt_counts,
-                    'postmeta'      => $postmeta_counts,
-                    'child_css'     => $css_status,
-                ],
-            ];
         },
     ] );
 
