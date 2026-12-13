@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: AsperAi Site Tools
- * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (ACF, plugins, navigatie, widgets, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.0.0
+ * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
+ * Version: 4.1.0
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.0.0' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.1.0' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -113,11 +113,11 @@ function aspera_host_is_subdomain(): bool {
 }
 
 /**
- * Geeft het ACF veldtype terug voor een gegeven veldslug.
+ * Geeft het SCF veldtype terug voor een gegeven veldslug.
  * Geeft null terug als de slug niet gevonden wordt.
  */
 /**
- * Bepaalt of een postmeta-key legitiem hoort bij het ACF-veld waarnaar zijn
+ * Bepaalt of een postmeta-key legitiem hoort bij het SCF-veld waarnaar zijn
  * _-referentie wijst.
  *
  * Een bestaande field key is op zichzelf geen bewijs dat de meta-key klopt: bij een
@@ -126,7 +126,7 @@ function aspera_host_is_subdomain(): bool {
  * zo'n rij als geldig.
  *
  * Top-level veld: de meta-key moet exact gelijk zijn aan de veldslug.
- * Subveld van een repeater of flexible content: ACF slaat elke rij op als
+ * Subveld van een repeater of flexible content: SCF slaat elke rij op als
  * {parent_slug}_{index}_{child_slug}, recursief bij nesting. Subveld van een
  * groepsveld: {parent_slug}_{child_slug}, zonder index. Het verwachte patroon
  * wordt opgebouwd uit de werkelijke parent-keten van het veld en niet uit een losse
@@ -175,12 +175,12 @@ function aspera_acf_meta_key_matches_field( string $meta_key, array $field, arra
 }
 
 /**
- * Alle actieve ACF-velden, uit de database én uit de local store (Local JSON en
+ * Alle actieve SCF-velden, uit de database én uit de local store (Local JSON en
  * acf_add_local_field_group() in PHP). Rijen in de vorm die
  * aspera_acf_meta_key_matches_field() verwacht: ID, post_parent, field_key, field_slug.
  *
  * Alleen de database lezen is niet genoeg: een site die zijn veldgroepen als Local
- * JSON vastlegt heeft geen acf-field posts, waardoor elke ACF-waarde als verweesd
+ * JSON vastlegt heeft geen acf-field posts, waardoor elke SCF-waarde als verweesd
  * zou gelden en de bijbehorende fix-actie de content zou wissen.
  *
  * Local velden krijgen een synthetische negatieve ID; hun parent (een field key bij
@@ -240,7 +240,7 @@ function aspera_acf_active_fields(): array {
 }
 
 /**
- * Menu-slugs van alle actieve ACF option pages: uit acf-ui-options-page posts én
+ * Menu-slugs van alle actieve SCF option pages: uit acf-ui-options-page posts én
  * in code geregistreerde pagina's (acf_add_options_page()).
  */
 function aspera_acf_active_options_page_slugs(): array {
@@ -391,7 +391,7 @@ function aspera_impreza_leftover_post_types(): array {
 }
 
 /**
- * Postmeta-keys van een restant-groep met hun aantal rijen. ACF-velden die toevallig
+ * Postmeta-keys van een restant-groep met hun aantal rijen. SCF-velden die toevallig
  * hetzelfde voorvoegsel hebben vallen erbuiten, samen met hun _-referentie.
  *
  * @return array<string,int> meta_key => aantal rijen
@@ -756,7 +756,7 @@ if ( ! defined( 'ASPERA_TAXONOMY_BACKUP_READ_MAX_BYTES' ) ) {
 
 /**
  * Verzamelt alle plekken die naar een taxonomy-slug verwijzen: post_content,
- * us_grid_layout-excerpts, ACF field group-locatieregels, ACF taxonomy-velden,
+ * us_grid_layout-excerpts, SCF field group-locatieregels, SCF taxonomy-velden,
  * nav menu items en themabestanden.
  *
  * Gedeeld tussen /taxonomy/validate (detectie) en de fix-action
@@ -773,7 +773,7 @@ if ( ! defined( 'ASPERA_TAXONOMY_BACKUP_READ_MAX_BYTES' ) ) {
 function aspera_taxonomy_references( string $taxonomy, ?array $theme_file_cache = null ): array {
     global $wpdb;
 
-    // ACF-interne post types leveren geen echte verwijzing op via post_content —
+    // SCF-interne post types leveren geen echte verwijzing op via post_content —
     // de veld- en groepsdefinities worden hieronder gericht gecontroleerd.
     $acf_internal_types = [
         'acf-taxonomy', 'acf-post-type', 'acf-field-group', 'acf-field',
@@ -824,7 +824,7 @@ function aspera_taxonomy_references( string $taxonomy, ?array $theme_file_cache 
         ];
     }
 
-    // Check 3: ACF field group locatieregels
+    // Check 3: SCF field group locatieregels
     $fg_refs = $wpdb->get_results( $wpdb->prepare(
         "SELECT ID, post_title FROM {$wpdb->posts}
          WHERE post_type = 'acf-field-group'
@@ -839,7 +839,7 @@ function aspera_taxonomy_references( string $taxonomy, ?array $theme_file_cache 
         ];
     }
 
-    // Check 4: ACF taxonomy-type velden
+    // Check 4: SCF taxonomy-type velden
     $field_refs = $wpdb->get_results( $wpdb->prepare(
         "SELECT ID, post_title, post_excerpt FROM {$wpdb->posts}
          WHERE post_type = 'acf-field'
@@ -1028,7 +1028,7 @@ function aspera_acf_group_single_post( int $group_id ): ?int {
 }
 
 /**
- * Bepaalt of een ACF-veldwaarde als niet-ingevuld geldt.
+ * Bepaalt of een SCF-veldwaarde als niet-ingevuld geldt.
  * Let op: "0" telt als ingevuld — dat is de opgeslagen waarde van een uitgevinkt
  * true_false-veld en dus een bewuste keuze, geen leeg veld.
  */
@@ -1040,7 +1040,44 @@ function aspera_acf_value_is_empty( $value ): bool {
 }
 
 /**
- * Valideert een ACF field group op structuurfouten.
+ * Zet een SCF-veldboom om naar een platte lijst, inclusief de velden binnen groepen,
+ * repeaters en flexible content. Velden binnen een clone-veld worden overgeslagen: die
+ * horen bij hun eigen field group en worden daar gecontroleerd.
+ *
+ * @return array<int,array{field:array,path:string,meta_key:?string}>
+ *         path: labels van de bovenliggende velden, leeg op het hoogste niveau.
+ *         meta_key: samengestelde meta_key, of null binnen repeater en flexible content.
+ */
+function aspera_flatten_acf_fields( array $fields, string $path = '', ?string $meta_prefix = '' ): array {
+    $out = [];
+    foreach ( $fields as $f ) {
+        if ( ! is_array( $f ) ) continue;
+        $name  = (string) ( $f['name'] ?? '' );
+        $type  = (string) ( $f['type'] ?? '' );
+        $out[] = [
+            'field'    => $f,
+            'path'     => $path,
+            'meta_key' => $meta_prefix === null ? null : $meta_prefix . $name,
+        ];
+        if ( $type === 'clone' ) continue;
+
+        $label = (string) ( $f['label'] ?? '' );
+        $here  = $path . ( $label !== '' ? $label : $name ) . ' > ';
+        if ( ! empty( $f['sub_fields'] ) && is_array( $f['sub_fields'] ) ) {
+            $child_prefix = ( $type === 'group' && $meta_prefix !== null ) ? $meta_prefix . $name . '_' : null;
+            $out          = array_merge( $out, aspera_flatten_acf_fields( $f['sub_fields'], $here, $child_prefix ) );
+        }
+        foreach ( (array) ( $f['layouts'] ?? [] ) as $layout ) {
+            if ( empty( $layout['sub_fields'] ) || ! is_array( $layout['sub_fields'] ) ) continue;
+            $layout_label = (string) ( $layout['label'] ?? $layout['name'] ?? '' );
+            $out          = array_merge( $out, aspera_flatten_acf_fields( $layout['sub_fields'], $here . $layout_label . ' > ', null ) );
+        }
+    }
+    return $out;
+}
+
+/**
+ * Valideert een SCF field group op structuurfouten.
  * Gedeelde logica voor /acf/validate/{id} en /acf/validate/all.
  *
  * @param int|string $group_id Post-ID, of de group key bij een groep uit Local JSON/PHP.
@@ -1049,6 +1086,7 @@ function aspera_acf_value_is_empty( $value ): bool {
 function aspera_validate_acf_group( $group_id ): array {
     $fields = acf_get_fields( $group_id );
     if ( ! $fields ) return [ 'fields' => [], 'issues' => [] ];
+    $flat = aspera_flatten_acf_fields( $fields );
 
     // Bedient deze group precies één pagina? Dan is een leeg veld nergens anders in gebruik.
     // Alleen voor groepen uit de database: in Local JSON (maatwerkthema) is een leeg veld
@@ -1056,13 +1094,19 @@ function aspera_validate_acf_group( $group_id ): array {
     $single_post_id = is_int( $group_id ) ? aspera_acf_group_single_post( $group_id ) : null;
 
     $all_keys = [];
-    foreach ( $fields as $f ) {
-        if ( ! empty( $f['key'] ) ) $all_keys[] = $f['key'];
+    foreach ( $flat as $item ) {
+        // __key: oorspronkelijke key van een veld dat via een clone-veld binnenkomt
+        foreach ( [ 'key', '__key' ] as $k ) {
+            if ( ! empty( $item['field'][ $k ] ) ) $all_keys[] = $item['field'][ $k ];
+        }
     }
 
     $issues = [];
 
-    foreach ( $fields as $f ) {
+    foreach ( $flat as $item ) {
+        $f          = $item['field'];
+        $path_label = $item['path'] . ( ( $f['label'] ?? '' ) !== '' ? $f['label'] : ( $f['name'] ?? '' ) );
+        $path_name  = $item['path'] . ( $f['name'] ?? '' );
         $name = $f['name'] ?? '';
         $key  = $f['key']  ?? '';
         $type = $f['type'] ?? '';
@@ -1072,7 +1116,7 @@ function aspera_validate_acf_group( $group_id ): array {
             $issues[] = [
                 'type'  => 'missing_name',
                 'key'   => $key,
-                'label' => $f['label'] ?? '',
+                'label' => $path_label,
             ];
         }
 
@@ -1083,7 +1127,7 @@ function aspera_validate_acf_group( $group_id ): array {
                     if ( ! empty( $rule['field'] ) && ! in_array( $rule['field'], $all_keys, true ) ) {
                         $issues[] = [
                             'type'        => 'broken_conditional_reference',
-                            'field_name'  => $name,
+                            'field_name'  => $path_name,
                             'field_key'   => $key,
                             'missing_ref' => $rule['field'],
                         ];
@@ -1103,7 +1147,7 @@ function aspera_validate_acf_group( $group_id ): array {
             if ( $has_int && $has_string ) {
                 $issues[] = [
                     'type'    => 'mixed_choice_key_types',
-                    'field'   => $name,
+                    'field'   => $path_name,
                     'choices' => array_keys( $f['choices'] ),
                 ];
             }
@@ -1113,7 +1157,7 @@ function aspera_validate_acf_group( $group_id ): array {
         if ( $type === 'wysiwyg' && (int) ( $f['media_upload'] ?? 1 ) !== 0 ) {
             $issues[] = [
                 'type'        => 'wysiwyg_media_upload_enabled',
-                'field_label' => $f['label'] ?? $name,
+                'field_label' => $path_label,
                 'field_slug'  => $name,
                 'field_key'   => $key,
             ];
@@ -1123,23 +1167,26 @@ function aspera_validate_acf_group( $group_id ): array {
         if ( $type === 'page_link' && (int) ( $f['allow_null'] ?? 0 ) !== 1 ) {
             $issues[] = [
                 'type'        => 'page_link_missing_allow_null',
-                'field_label' => $f['label'] ?? $name,
+                'field_label' => $path_label,
                 'field_slug'  => $name,
                 'field_key'   => $key,
             ];
         }
 
         // Leeg veld in een group die maar één pagina bedient: aannemelijk deprecated.
-        // tab, accordion en message dragen geen waarde en zijn dus altijd "leeg".
+        // tab, accordion, message, group en clone dragen zelf geen waarde en zijn dus
+        // altijd "leeg". In een groepsveld telt de samengestelde meta_key; velden in een
+        // repeater of flexible content (meta_key null) blijven buiten deze controle.
         if (
             $single_post_id !== null
             && $name !== ''
-            && ! in_array( $type, [ 'tab', 'accordion', 'message' ], true )
-            && aspera_acf_value_is_empty( get_post_meta( $single_post_id, $name, true ) )
+            && $item['meta_key'] !== null
+            && ! in_array( $type, [ 'tab', 'accordion', 'message', 'group', 'clone' ], true )
+            && aspera_acf_value_is_empty( get_post_meta( $single_post_id, $item['meta_key'], true ) )
         ) {
             $issues[] = [
                 'type'        => 'unused_acf_field',
-                'field_label' => $f['label'] ?? $name,
+                'field_label' => $path_label,
                 'field_slug'  => $name,
                 'field_key'   => $key,
                 'post_id'     => $single_post_id,
@@ -1147,7 +1194,7 @@ function aspera_validate_acf_group( $group_id ): array {
         }
     }
 
-    return [ 'fields' => $fields, 'issues' => $issues ];
+    return [ 'fields' => $fields, 'issues' => $issues, 'checked_count' => count( $flat ) ];
 }
 
 /**
@@ -1732,162 +1779,112 @@ function aspera_admin_page_pdf_export(): void {
 // hernoemen of hergebruiken, anders verschuiven bestaande vinkjes.
 
 const ASPERA_CHECKLIST_PAGE_SLUG = 'aspera-launch-checklist';
-const ASPERA_CHECKLIST_VERSION   = '1.5.0';
+const ASPERA_CHECKLIST_VERSION   = '1.6.0';
 const ASPERA_CHECKLIST_OPTION    = 'aspera_launch_checklist';
-
-/**
- * Item-keys die alleen relevant zijn met Impreza (of een child daarvan) als
- * actief thema. Op maatwerk-sites zonder Impreza worden ze uit de definitie
- * gehaald, zodat ze niet getoond worden en niet meetellen.
- */
-const ASPERA_CHECKLIST_IMPREZA_ONLY = [
-    'opt_uptime_monitor',
-    'opt_wp_enqueue',
-    'opt_afbeeldingformaten',
-    'thema_lazy_loading',
-    'thema_standaard_layout',
-    'thema_wpb_templates',
-    'thema_api_koppelen',
-    'thema_kleurprofiel',
-    'thema_optimalisatie',
-    'thema_backup_opties',
-    'thema_schema',
-    'plugins_wpb_modules',
-    'gb_wpb_rechten',
-];
 
 /**
  * Checklist-definitie: categorieën met items. Bij uitbreiding altijd een
  * nieuwe key toevoegen en de ASPERA_CHECKLIST_VERSION bumpen.
- * Zonder actief Impreza(-child)thema vallen de ASPERA_CHECKLIST_IMPREZA_ONLY
- * items weg; een categorie die daardoor leeg raakt verdwijnt ook.
  */
 function aspera_checklist_definition(): array {
-    $definition = aspera_checklist_definition_full();
-    if ( strtolower( (string) get_template() ) === 'impreza' ) return $definition;
-
-    foreach ( $definition as $cat => $items ) {
-        foreach ( ASPERA_CHECKLIST_IMPREZA_ONLY as $key ) unset( $items[ $key ] );
-        if ( empty( $items ) ) unset( $definition[ $cat ] );
-        else $definition[ $cat ] = $items;
-    }
-    return $definition;
-}
-
-/**
- * Volledige checklist-definitie, ongeacht het actieve thema.
- */
-function aspera_checklist_definition_full(): array {
     return [
         'Aspera' => [
-            'aspera_full_audit' => 'Full site audit',
+            'aspera_full_audit' => 'Site-audit in AsperAi gedraaid met een score van 100%',
         ],
         'Formulieren' => [
-            'wpf_verzending'    => 'Verzending en aankomst controleren',
-            'wpf_instellingen'  => 'Formulier instellingen controleren',
-            'wpf_privacy'       => 'Privacyvermelding onder formulier(en)',
-            'wpf_recaptcha'     => 'Google Recaptcha',
-            'wpf_notificatie'   => 'Notificatie of redirect formulieren',
-            'wpf_inzendingen'   => 'Inzendingen database opslaan',
+            'wpf_verzending'    => 'Elk formulier getest: verzending lukt en e-mail komt aan',
+            'wpf_instellingen'  => 'Ontvanger (adres klant), eventuele CC, reply-to en onderwerp per formulier kloppen en zijn instelbaar via een option page',
+            'wpf_verplichte_velden' => 'Verplichte velden (zoals e-mailadres en onderwerp, verschilt per formulier) zijn ingesteld en zichtbaar gemarkeerd',
+            'wpf_privacy'       => 'Privacytekst met link naar privacyverklaring onder elk formulier',
+            'wpf_recaptcha'     => 'Google reCAPTCHA werkt op elk formulier',
+            'wpf_notificatie'   => 'Na verzending verschijnt een bevestiging of bedanktpagina',
+            'wpf_inzendingen'   => 'Per site beoordeeld of inzendingen in de database bewaard moeten worden, en zo ja ingesteld',
         ],
         'Cache' => [
-            'cache_wpfc'  => 'WP Fastest Cache configuratie',
-            'cache_redis' => 'Redis Object cache configuratie',
+            'cache_wpfc'  => 'WP Fastest Cache ingesteld volgens de audit',
+            'cache_redis' => 'Plugin Redis Object Cache actief en verbonden',
         ],
         'SMTP' => [
-            'smtp_brevo_domein' => 'Domein in Brevo',
-            'smtp_instellen'    => 'SMTP instellen',
+            'smtp_brevo_domein' => 'Afzenderdomein toegevoegd en geverifieerd in Brevo',
+            'smtp_instellen'    => 'WP Mail SMTP gekoppeld en testmail ontvangen',
         ],
         'Design' => [
-            'design_widgets'          => 'Widgets volgorde en gebruik controleren',
-            'design_fouten'           => 'Controleren op fouten: design, links, buttons, navigatie',
-            'design_logo_link'        => 'Logo link',
-            'design_ongebruikte_css'  => 'Ongebruikte CSS verwijderen',
-            'design_cropping'         => 'Cropping afbeeldingen grids',
-            'design_aspera_footer'    => 'Aspera footer toevoegen',
-            'design_copyright_footer' => 'Copyright footer toevoegen',
+            'design_widgets'          => 'Option pages volgen de opbouw van de website (header boven footer) en bevatten geen lege of vervallen velden',
+            'design_fouten'           => 'Alle pagina’s nagelopen op fouten in design, links, knoppen en navigatie',
+            'design_logo_link'        => 'Logo in de header linkt naar de homepage',
+            'design_ongebruikte_css'  => 'Ongebruikte CSS uit het thema verwijderd',
+            'design_cropping'         => 'Afbeeldingen in kaarten en overzichten hebben een goede uitsnede',
+            'design_aspera_footer'    => 'Vermelding van Aspera Grafica met link in de footer',
+            'design_copyright_footer' => 'Copyrightregel met bedrijfsnaam in de footer; het jaartal wordt elk jaar automatisch bijgewerkt',
+            'design_snelheid' => 'Snelheidstest uitgevoerd op mobiel en desktop en pagina’s geoptimaliseerd volgens best practices voor een snelle laadtijd',
         ],
         'Thema' => [
-            'thema_favicon'          => 'Favicon toevoegen',
-            'thema_schema'           => 'Schema aanzetten',
-            'thema_404'              => '404 configuratie',
-            'thema_backup_opties'    => 'Backup thema-opties',
-            'thema_optimalisatie'    => 'Thema optimalisatie',
-            'thema_kleurprofiel'     => 'Kleurprofiel opslaan',
-            'thema_gmaps_key'        => 'GMaps API key',
-            'thema_api_koppelen'     => 'Theme API koppelen',
-            'thema_wpb_templates'    => 'WPB Templates verwijderen',
-            'thema_responsive'       => 'Responsive weergave testen',
-            'thema_standaard_themas' => 'Standaard thema’s verwijderen',
-            'thema_standaard_layout' => 'Standaard pagina layout voor nieuwe pagina',
-            'thema_lazy_loading'     => 'Lazy loading uitzetten afbeeldingen: header, caroussel',
+            'thema_favicon'          => 'Favicon (site-icoon) ingesteld',
+            'thema_404'              => '404-pagina werkt en heeft eigen tekst en navigatie',
+            'thema_responsive'       => 'Weergave getest op mobiel, tablet en desktop',
+            'thema_standaard_themas' => 'Ongebruikte thema’s verwijderd',
+            'thema_optie_instellingen' => 'Option page aanwezig voor het bewerken van site-instellingen',
+            'thema_optie_teksten' => 'Option page aanwezig voor vaste teksten',
         ],
         'Webhosting' => [
-            'host_demo_verwijderen'          => 'Demo verwijderen',
-            'host_php_256m'                  => 'PHP: 256M',
-            'host_forceer_ssl'               => 'Forceer SSL',
-            'host_ftp'                       => 'Controleer FTP',
-            'host_nieuwste_php'              => 'Nieuwste PHP',
-            'host_litespeed_flag'            => '.litespeed_flag voor mijn.host',
-            'host_acme_ssl'                  => 'Acme SSL activeren',
-            'host_redis'                     => 'Redis aanzetten en WPCONFIG regel',
+            'host_demo_verwijderen'          => 'Demosite op aspera-demo.nl verwijderd, inclusief database',
+            'host_php_256m'                  => 'PHP memory_limit staat op minimaal 256M',
+            'host_forceer_ssl'               => 'HTTP wordt doorgestuurd naar HTTPS',
+            'host_ftp'                       => 'Via FTP gecontroleerd: geen mappen op de server die niet door WordPress gebruikt worden',
+            'host_nieuwste_php'              => 'Site draait op de nieuwste PHP-versie die de hosting ondersteunt',
+            'host_litespeed_flag'            => 'Bestand .litespeed_flag staat in de hoofdmap van de site, zodat de webhosting LiteSpeed Cache niet automatisch installeert',
+            'host_acme_ssl'                  => 'SSL-certificaat via ACME actief, met automatische verlenging',
+            'host_redis'                     => 'Redis aangezet bij de hosting en regel toegevoegd aan wp-config.php',
         ],
         'Content' => [
-            'content_cross_browser'     => 'Cross-browser controle',
-            'content_search_replace'    => 'Domeinnaam search & replace',
-            'content_permalinks'        => 'Permalinks: ‘%category%/%postname%’ blogs en shops',
-            'content_je_u'              => 'Je/jouw u/uw controleren',
-            'content_prullenbak'        => 'Prullenbak legen',
-            'content_vimeo'             => 'Vimeo iFrame weergave',
-            'content_ongebruikte_media' => 'Ongebruikte media verwijderen',
-            'content_maintenance'       => 'Maintenance mode controle',
-            'content_post_categorie'    => 'Post categorie instellen',
-            'content_wp_content_url'    => 'wp-content URL in CSS',
-            'content_privacy'           => 'Privacy / Disclaimer controle',
+            'content_cross_browser'     => 'Site getest in Chrome, Safari, Firefox en Edge',
+            'content_search_replace'    => 'Geen verwijzingen meer naar het ontwikkeldomein in de database',
+            'content_permalinks'        => 'Permalinks: /%category%/%postname%/ bij blogs en shops, anders /%postname%/',
+            'content_je_u'              => 'Aanspreekvorm (je of u) overal gelijk',
+            'content_prullenbak'        => 'Prullenbak van berichten, pagina’s en media geleegd',
+            'content_vimeo'             => 'Vimeo-video’s tonen Aspera Grafica niet als auteur en de spelerkleur past bij de huisstijl van de klant',
+            'content_ongebruikte_media' => 'Ongebruikte bestanden uit de mediabibliotheek verwijderd',
+            'content_maintenance'       => 'Onderhoudsmodus staat uit',
+            'content_post_categorie'    => 'Eigen standaardcategorie voor berichten ingesteld in plaats van "Geen categorie"',
+            'content_wp_content_url'    => 'CSS bevat geen absolute URL’s naar het ontwikkeldomein',
+            'content_privacy'           => 'Privacyverklaring en disclaimer aanwezig, met juiste bedrijfsgegevens',
         ],
         'SEO' => [
-            'seo_titel_tagline'  => 'Site titel en tagline',
-            'seo_indexering'     => 'Google Indexering',
-            'seo_yoast'          => 'Yoast configuratie',
-            'seo_meta_uniek'     => 'Unieke metatitel en omschrijving voor primaire pagina’s',
-            'seo_noindex'        => 'No-index pagina’s',
-            'seo_search_console' => 'Search Console configuratie',
-            'seo_sitemap'        => 'Sitemap toevoegen',
-            'seo_redirects'      => 'Links doorverwijzen',
-            'seo_burst'          => 'Burst installeren',
-            'seo_burst_console'  => 'Burst koppelen aan Search Console',
-            'seo_schema_key'     => 'Schema instellen voor key-pagina’s',
-            'seo_robots'         => 'Robots.txt aanmaken',
+            'seo_titel_tagline'  => 'Sitetitel en ondertitel ingevuld',
+            'seo_indexering'     => 'Instelling "Zoekmachines blokkeren" in WordPress staat uit',
+            'seo_yoast'          => 'Algemene instellingen van Yoast SEO ingevuld',
+            'seo_meta_uniek'     => 'Primaire pagina’s hebben een unieke metatitel en meta-omschrijving',
+            'seo_noindex'        => 'Noindex op privacy-, voorwaarden- en bedanktpagina’s',
+            'seo_search_console' => 'Domein toegevoegd en geverifieerd in Google Search Console',
+            'seo_sitemap'        => 'Yoast-sitemap ingediend in Google Search Console',
+            'seo_redirects'      => 'Oude URL’s verwijzen met een 301-redirect naar de nieuwe',
+            'seo_burst'          => 'Burst Statistics geïnstalleerd en meet bezoeken',
+            'seo_burst_console'  => 'Burst gekoppeld aan Google Search Console',
+            'seo_schema_key'     => 'Yoast-schematype ingesteld voor belangrijke pagina’s',
+            'seo_robots'         => 'robots.txt is bereikbaar, blokkeert geen pagina’s en verwijst naar de Yoast-sitemap',
         ],
         'Plugins' => [
-            'plugins_deactiveren'     => 'Ongebruikte plugins deactiveren',
-            'plugins_wpb_modules'     => 'WPB modules deactiveren',
-            'plugins_licenties'       => 'Licentiecode(s) koppelen',
-            'plugins_media_converter' => 'Media Converter configuratie',
-            'plugins_wp_optimize'     => 'WP-Optimize configuratie',
-            'plugins_aios'            => 'WP All-in One Security configuratie',
-            'plugins_auto_updates'    => 'Auto-updates aanzetten voor de juiste plugins (mu-plugin verwijderen)',
+            'plugins_deactiveren'     => 'Ongebruikte plugins gedeactiveerd en verwijderd',
+            'plugins_licenties'       => 'Licenties van betaalde plugins geactiveerd',
+            'plugins_media_converter' => 'Converter for Media ingesteld en bestaande afbeeldingen omgezet',
+            'plugins_wp_optimize'     => 'WP-Optimize ingesteld met dagelijkse opschoning',
+            'plugins_aios'            => 'All-In-One Security (AIOS) ingesteld volgens de audit',
+            'plugins_auto_updates'    => 'Auto-updates aan voor alle plugins; mu-plugin van Installatron (oude hosting) verwijderd',
         ],
         'Cookies' => [
-            'cookies_wpconsent' => 'WPConsent instellen',
+            'cookies_wpconsent' => 'Cookiemelding (WPConsent) ingesteld; tracking start pas na toestemming',
         ],
         'Aspera Grafica' => [
-            'ag_excel_websites'   => 'Toevoegen aan website-exceloverzicht',
-            'ag_password_manager' => 'Logingegevens in password manager',
-            'ag_excel_support'    => 'Toevoegen aan supportpakket-exceloverzicht',
+            'ag_excel_websites'   => 'Site toegevoegd aan het Excel-overzicht van websites',
+            'ag_password_manager' => 'Inloggegevens opgeslagen in de wachtwoordmanager',
+            'ag_excel_support'    => 'Site toegevoegd aan het Excel-overzicht van supportpakketten',
         ],
         'Gebruikersbeheer' => [
-            'gb_admin_menu_editor' => 'Admin menu editor configuratie',
-            'gb_wpb_rechten'       => 'WPB rechten bewerken',
-            'gb_view_panelen'      => 'View-panelen aanpassen',
+            'gb_admin_menu_editor' => 'Admin Menu Editor handmatig ingesteld voor deze site',
         ],
         'Optioneel' => [
-            'opt_yoast_acf'          => 'Yoast ACF configuratie',
-            'opt_burst_ga'           => 'Google Analytics configuratie',
-            'opt_dns_forward'        => 'DNS forward controle',
-            'opt_wp_enqueue'         => 'WP Enqueue script toevoegen',
-            'opt_afbeeldingformaten' => 'Afbeeldingformaten thema verwijderen',
-            'opt_uptime_monitor'     => 'UpSolutions uptime monitor activeren',
+            'opt_burst_ga'           => 'Google Analytics gekoppeld en laadt pas na toestemming',
+            'opt_dns_forward'        => 'Bij een domein op een externe host: DNS verwijst volledig en getest naar de server van Aspera',
         ],
     ];
 }
@@ -1926,6 +1923,24 @@ function aspera_checklist_state(): array {
         'ignored'  => $filter( $raw['ignored'] ?? [] ),
         'saved_at' => (string) ( $raw['saved_at'] ?? '' ),
         'version'  => (string) ( $raw['version'] ?? '' ),
+    ];
+}
+
+/**
+ * Telling en percentage bij een state uit aspera_checklist_state(). Genegeerde items
+ * tellen niet mee. Gedeeld door de checklist-pagina en het /checklist-endpoint.
+ */
+function aspera_checklist_progress( array $state ): array {
+    $total    = count( aspera_checklist_all_keys() );
+    $ignored  = count( $state['ignored'] );
+    $relevant = max( 0, $total - $ignored );
+    $done     = count( array_diff_key( $state['checked'], $state['ignored'] ) );
+    return [
+        'total'    => $total,
+        'ignored'  => $ignored,
+        'relevant' => $relevant,
+        'done'     => $done,
+        'pct'      => $relevant > 0 ? (int) round( $done / $relevant * 100 ) : 100,
     ];
 }
 
@@ -1997,14 +2012,13 @@ function aspera_checklist_page_render(): void {
     $checked    = $state['checked'];
     $ignored    = $state['ignored'];
 
-    $total_all     = count( aspera_checklist_all_keys() );
-    $ignored_count = count( $ignored );
-    $relevant      = max( 0, $total_all - $ignored_count );
-    $done          = 0;
-    foreach ( $checked as $k => $_ ) {
-        if ( ! isset( $ignored[ $k ] ) ) $done++;
-    }
-    $pct = $relevant > 0 ? (int) round( $done / $relevant * 100 ) : 100;
+    [
+        'total'    => $total_all,
+        'ignored'  => $ignored_count,
+        'relevant' => $relevant,
+        'done'     => $done,
+        'pct'      => $pct,
+    ] = aspera_checklist_progress( $state );
     [ $pct_color, $pct_label ] = aspera_checklist_progress_style( $pct );
 
     echo '<div class="wrap" id="aspera-checklist-page">';
@@ -2518,7 +2532,7 @@ add_action( 'wp_ajax_aspera_apply_fix', function () {
                 }
                 if ( aspera_acf_meta_key_matches_field( $meta_key, $fields_by_key[ $ref ], $fields_by_id ) ) {
                     wp_send_json_error(
-                        'Verificatie mislukt: meta_key "' . $meta_key . '" hoort bij het actieve ACF-veld "'
+                        'Verificatie mislukt: meta_key "' . $meta_key . '" hoort bij het actieve SCF-veld "'
                         . $fields_by_key[ $ref ]['field_slug'] . '". Verwijdering geannuleerd.'
                     );
                 }
@@ -2540,7 +2554,7 @@ add_action( 'wp_ajax_aspera_apply_fix', function () {
             if ( ! $option_prefix ) {
                 wp_send_json_error( 'option_prefix ontbreekt.' );
             }
-            // Re-verify: actieve ACF field keys, DB + Local JSON/PHP (zelfde bron als /options/validate)
+            // Re-verify: actieve SCF field keys, DB + Local JSON/PHP (zelfde bron als /options/validate)
             $active_field_keys = array_column( aspera_acf_active_fields(), 'field_key' );
             // Haal alle _options_* refs op met field_* waarden (zelfde query als options/validate)
             $refs = $wpdb->get_results(
@@ -2613,7 +2627,7 @@ add_action( 'wp_ajax_aspera_apply_fix', function () {
 
         case 'enable_page_link_allow_null':
             if ( ! function_exists( 'acf_get_field' ) || ! function_exists( 'acf_update_field' ) ) {
-                wp_send_json_error( 'ACF is niet actief.' );
+                wp_send_json_error( 'SCF is niet actief.' );
             }
             $field_key = sanitize_text_field( $_POST['field_key'] ?? '' );
             if ( ! $field_key ) {
@@ -2951,10 +2965,10 @@ function aspera_get_violation_admin_link( string $category, string $rule, $post_
 
     switch ( $category ) {
         case 'cpt':
-            return [ 'url' => admin_url( 'edit.php?post_type=acf-post-type' ), 'title' => 'ACF Post Types' ];
+            return [ 'url' => admin_url( 'edit.php?post_type=acf-post-type' ), 'title' => 'SCF Post Types' ];
 
         case 'taxonomy':
-            return [ 'url' => admin_url( 'edit.php?post_type=acf-taxonomy' ), 'title' => 'ACF Taxonomies' ];
+            return [ 'url' => admin_url( 'edit.php?post_type=acf-taxonomy' ), 'title' => 'SCF Taxonomies' ];
 
         case 'nav':
             return [ 'url' => admin_url( 'nav-menus.php' ), 'title' => "Menu's" ];
@@ -3015,7 +3029,7 @@ function aspera_get_rules_per_category(): array {
     if ( $reg !== null ) return $reg;
     $reg = [
         'plugins' => [ 'impreza_component_installed','extra_plugin','maintenance_mode_active' ],
-        'cpt' => [ 'empty_labels','unexpected_supports','missing_title_support','nav_menus_no_frontend','cptui_leftover' ],
+        'cpt' => [ 'empty_labels','missing_title_support','nav_menus_no_frontend','nav_menus_missing_frontend','custom_permissions','cptui_leftover' ],
         'db_tables' => [ 'orphaned_table','unknown_table','orphaned_post_type','orphaned_plugin_options','impreza_leftover_options','impreza_leftover_posts','impreza_leftover_meta','orphaned_plugin_meta','wpo_schedule_disabled','wpo_schedule_wrong_interval','wpo_cleanup_task_missing' ],
         'nav' => [ 'unused_nav_menu','external_link_no_target_blank' ],
         'taxonomy' => [ 'orphaned_taxonomy','orphaned_taxonomy_has_dependencies','taxonomy_backup_present' ],
@@ -3061,17 +3075,17 @@ function aspera_get_rule_context(): array {
         'cache_language_not_english' => [ 'label' => 'Plugin-taal niet Engels', 'explanation' => 'Admin-interface van WP Fastest Cache is niet op Engels gezet; visueel inconsistent met overige Aspera-conventie.', 'action' => 'WP Fastest Cache > Languages > kies English (US) of English (UK).' ],
         'cache_toolbar_admin_only_missing' => [ 'label' => 'Admin-toolbar niet beperkt tot beheerder', 'explanation' => 'Cache-toolbar is voor andere user-rollen zichtbaar; klanten zien admin-tooling.', 'action' => 'WP Fastest Cache > Toolbar > activeer "Admin only".' ],
 
-        // ── ACF slugs / cross-context ─────────────────────────────────────
-        'missing_name' => [ 'label' => 'ACF-veld zonder naam', 'explanation' => 'Field heeft geen naam-attribuut.', 'action' => 'Open de field group in ACF en geef het veld een naam.' ],
-        'broken_conditional_reference' => [ 'label' => 'ACF conditional logic verwijst naar niet-bestaand veld', 'explanation' => 'Een veld heeft conditional-logic die wijst naar een veld dat niet (meer) bestaat.', 'action' => 'Open de field group, los de conditional logic op (verwijder of pas aan).' ],
-        'mixed_choice_key_types' => [ 'label' => 'ACF select-veld met gemixte key-types', 'explanation' => 'Choices in een select hebben deels numerieke deels string-keys; lastig te queryen.', 'action' => 'Standaardiseer choice-keys (alle string of alle numeriek).' ],
-        'wysiwyg_media_upload_enabled' => [ 'label' => 'ACF wysiwyg met media-upload aan', 'explanation' => 'Een wysiwyg-veld laat media-upload toe; klanten kunnen ongecontroleerd images plaatsen.', 'action' => 'ACF veld > Toolbar > zet "Media Upload" uit.' ],
-        'page_link_missing_allow_null' => [ 'label' => 'ACF page-link zonder allow null', 'explanation' => 'Een page-link-veld heeft "Sta null toe" uitgeschakeld; het veld kan dan niet leeggelaten worden.', 'action' => 'ACF veld > zet "Sta null toe" aan (of gebruik de Fix-knop).' ],
+        // ── SCF slugs / cross-context ─────────────────────────────────────
+        'missing_name' => [ 'label' => 'SCF-veld zonder naam', 'explanation' => 'Field heeft geen naam-attribuut.', 'action' => 'Open de field group in SCF en geef het veld een naam.' ],
+        'broken_conditional_reference' => [ 'label' => 'SCF conditional logic verwijst naar niet-bestaand veld', 'explanation' => 'Een veld heeft conditional-logic die wijst naar een veld dat niet (meer) bestaat.', 'action' => 'Open de field group, los de conditional logic op (verwijder of pas aan).' ],
+        'mixed_choice_key_types' => [ 'label' => 'SCF select-veld met gemixte key-types', 'explanation' => 'Choices in een select hebben deels numerieke deels string-keys; lastig te queryen.', 'action' => 'Standaardiseer choice-keys (alle string of alle numeriek).' ],
+        'wysiwyg_media_upload_enabled' => [ 'label' => 'SCF wysiwyg met media-upload aan', 'explanation' => 'Een wysiwyg-veld laat media-upload toe; klanten kunnen ongecontroleerd images plaatsen.', 'action' => 'SCF veld > Toolbar > zet "Media Upload" uit.' ],
+        'page_link_missing_allow_null' => [ 'label' => 'SCF page-link zonder allow null', 'explanation' => 'Een page-link-veld heeft "Sta null toe" uitgeschakeld; het veld kan dan niet leeggelaten worden.', 'action' => 'SCF veld > zet "Sta null toe" aan (of gebruik de Fix-knop).' ],
 
         // ── Orphaned ─────────────────────────────────────────────────────
         'orphaned_meta' => [ 'label' => 'Verweesde post-meta', 'explanation' => 'Een meta_key wordt nergens meer in field groups, templates of code gerefereerd; alleen historische data in postmeta.', 'action' => 'Beoordeel of de meta verwijderd kan; gebruik fix-button om alle rijen te verwijderen.' ],
-        'orphaned_meta_slug_mismatch' => [ 'label' => 'Meta-key hoort niet bij zijn veld', 'explanation' => 'De _-referentie wijst naar een bestaand ACF-veld, maar de meta_key komt niet overeen met de slug van dat veld en is ook geen repeater-, flexible- of groepsrij ervan. Ontstaat bij een hernoemd, verwijderd of gedupliceerd veld: de oude meta-rij blijft achter met een referentie naar het overgebleven veld.', 'action' => 'Controleer of de data nog ergens gebruikt wordt; gebruik de fix-button om de rijen en de _-referentie te verwijderen.' ],
-        'stale_meta_field_key' => [ 'label' => 'Verouderde field key referentie', 'explanation' => 'Een veld met deze slug bestaat nog, maar de _-referentie wijst naar een field key die niet meer bestaat. ACF valt dan terug op naam-lookup, waardoor het veld meestal blijft werken maar de koppeling niet meer expliciet is.', 'action' => 'Werk de _-referentie bij naar de actuele field key van het veld met deze slug.' ],
+        'orphaned_meta_slug_mismatch' => [ 'label' => 'Meta-key hoort niet bij zijn veld', 'explanation' => 'De _-referentie wijst naar een bestaand SCF-veld, maar de meta_key komt niet overeen met de slug van dat veld en is ook geen repeater-, flexible- of groepsrij ervan. Ontstaat bij een hernoemd, verwijderd of gedupliceerd veld: de oude meta-rij blijft achter met een referentie naar het overgebleven veld.', 'action' => 'Controleer of de data nog ergens gebruikt wordt; gebruik de fix-button om de rijen en de _-referentie te verwijderen.' ],
+        'stale_meta_field_key' => [ 'label' => 'Verouderde field key referentie', 'explanation' => 'Een veld met deze slug bestaat nog, maar de _-referentie wijst naar een field key die niet meer bestaat. SCF valt dan terug op naam-lookup, waardoor het veld meestal blijft werken maar de koppeling niet meer expliciet is.', 'action' => 'Werk de _-referentie bij naar de actuele field key van het veld met deze slug.' ],
         'orphaned_table' => [ 'label' => 'Verweesde database-tabel', 'explanation' => 'Een tabel hoort bij een plugin/feature die niet meer actief is.', 'action' => 'Bevestig dat de tabel niet meer nodig is en drop hem.' ],
         'wpo_schedule_disabled' => [ 'label' => 'WP-Optimize opschoning staat uit', 'explanation' => 'De geplande opschoning van WP-Optimize is uitgeschakeld. Revisies, auto-drafts en verlopen transients blijven zich dan opstapelen in de database.', 'action' => 'Zet in WP-Optimize onder Settings de optie "Enable scheduled clean-up and optimization" aan.' ],
         'wpo_schedule_wrong_interval' => [ 'label' => 'WP-Optimize met afwijkend interval', 'explanation' => 'De geplande opschoning draait op een ander interval dan dagelijks. Bij een lagere frequentie loopt de database tussen twee runs verder vol.', 'action' => 'Zet het interval in WP-Optimize op Daily.' ],
@@ -3081,7 +3095,7 @@ function aspera_get_rule_context(): array {
         'impreza_leftover_options' => [ 'label' => 'Impreza-restanten in options', 'explanation' => 'Impreza (of het meegeleverde WPBakery) is niet meer geïnstalleerd, maar de options ervan staan nog in de database. Ze worden niet meer gelezen; een deel laadt wel bij elke request mee (autoload).', 'action' => 'Verwijder de options met de fix-button. Vooraf wordt een backup in een eigen option gezet.' ],
         'impreza_leftover_posts' => [ 'label' => 'Impreza-restanten in posts', 'explanation' => 'Impreza, UpSolution Core of WPBakery is niet meer geïnstalleerd, maar templates, headers, page blocks of andere posts ervan staan nog in de database. Ze zijn in wp-admin niet meer zichtbaar.', 'action' => 'Verwijder de posts met de fix-button. Vooraf wordt een backup in een eigen option gezet. Controleer bij portfolio, testimonials en formulierinzendingen eerst of de inhoud is overgezet.' ],
         'impreza_leftover_meta' => [ 'label' => 'Impreza-restanten in postmeta', 'explanation' => 'Pagina- en afbeeldingsinstellingen van Impreza of WPBakery staan nog bij de posts, terwijl niets ze nog leest.', 'action' => 'Verwijder de rijen met de fix-button. Vooraf wordt een backup in een eigen option gezet.' ],
-        'impreza_component_installed' => [ 'label' => 'UpSolution Core of WPBakery aanwezig', 'explanation' => 'Deze plugin hoort bij Impreza en wordt op elke site vervangen door een maatwerkthema met ACF/SCF.', 'action' => 'Migreer de site naar een maatwerkthema en verwijder daarna de plugin.' ],
+        'impreza_component_installed' => [ 'label' => 'UpSolution Core of WPBakery aanwezig', 'explanation' => 'Deze plugin hoort bij Impreza en wordt op elke site vervangen door een maatwerkthema met SCF.', 'action' => 'Migreer de site naar een maatwerkthema en verwijder daarna de plugin.' ],
         'orphaned_plugin_options' => [ 'label' => 'Options van inactieve plugin', 'explanation' => 'wp_options-rijen van een plugin die niet meer actief is.', 'action' => 'Beoordeel of options nog nodig (deactivatie tijdelijk?) en verwijder anders.' ],
         'orphaned_plugin_meta' => [ 'label' => 'Postmeta van inactieve plugin', 'explanation' => 'Postmeta-rijen van een plugin die niet meer actief is.', 'action' => 'Beoordeel en verwijder.' ],
         'orphaned_taxonomy' => [ 'label' => 'Verweesde taxonomy', 'explanation' => 'Een taxonomy is niet meer geregistreerd maar terms en relaties bestaan nog.', 'action' => 'Verwijder ongebruikte terms of herregistreer de taxonomy.' ],
@@ -3141,10 +3155,11 @@ function aspera_get_rule_context(): array {
 
         // ── CPT ───────────────────────────────────────────────────────────
         'empty_labels' => [ 'label' => 'CPT zonder labels', 'explanation' => 'Labels-array is leeg of incomplete.', 'action' => 'Vul labels (singular_name, menu_name, etc.).' ],
-        'unexpected_supports' => [ 'label' => 'CPT met ongebruikelijke supports-array', 'explanation' => 'Supports bevat onverwachte features.', 'action' => 'Beoordeel en pas supports aan.' ],
         'missing_title_support' => [ 'label' => 'CPT zonder title-support', 'explanation' => 'CPT heeft geen "title" in supports; admin-edit broken.', 'action' => 'Voeg "title" toe.' ],
         'nav_menus_no_frontend' => [ 'label' => 'CPT zonder publicly_queryable', 'explanation' => 'CPT laat zich niet via menu naar frontend linken.', 'action' => 'Beoordeel; activeer publicly_queryable indien nodig.' ],
-        'cptui_leftover' => [ 'label' => 'CPTUI-data nog aanwezig', 'explanation' => 'cptui_post_types option bestaat terwijl ACF leidend is.', 'action' => 'Verwijder CPTUI-data of migreer.' ],
+        'nav_menus_missing_frontend' => [ 'label' => 'CPT niet kiesbaar in menu\'s', 'explanation' => 'Het post type heeft een voorkant, maar show_in_nav_menus staat uit. Losse items zijn dan niet aan een menu toe te voegen.', 'action' => 'Beoordeel of dit bewust is; zet anders show_in_nav_menus aan in de CPT-registratie.' ],
+        'custom_permissions' => [ 'label' => 'CPT met eigen gebruikersrechten', 'explanation' => 'rename_capabilities staat aan, waardoor het post type eigen rechten gebruikt. Rollen zonder die rechten zien het post type niet in wp-admin.', 'action' => 'Beoordeel of dit bewust is; zet anders de eigen rechten uit in de CPT-registratie.' ],
+        'cptui_leftover' => [ 'label' => 'CPTUI-data nog aanwezig', 'explanation' => 'cptui_post_types option bestaat terwijl SCF leidend is.', 'action' => 'Verwijder CPTUI-data of migreer.' ],
 
         // ── Nav ──────────────────────────────────────────────────────────
         'unused_nav_menu' => [ 'label' => 'Ongebruikt navigatiemenu', 'explanation' => 'Menu bestaat maar is nergens aan een location toegewezen.', 'action' => 'Verwijder of wijs toe aan location.' ],
@@ -3153,7 +3168,7 @@ function aspera_get_rule_context(): array {
         // ── CSS ───────────────────────────────────────────────────────────
 
         // ── WPBakery shortcode-conventies ─────────────────────────────────
-        'unused_acf_field' => [ 'label' => 'Leeg ACF-veld (aannemelijk deprecated)', 'explanation' => 'Het veld is leeg op de enige pagina waarvoor deze field group geldt. Er is geen tweede post die de waarde alsnog vult, dus het veld wordt nergens gebruikt en houdt onnodig ruimte bezet in de editor.', 'action' => 'Controleer of het veld nog nodig is; zo niet, verwijder het uit de field group en haal daarna de eventuele verwijzing uit het template.' ],
+        'unused_acf_field' => [ 'label' => 'Leeg SCF-veld (aannemelijk deprecated)', 'explanation' => 'Het veld is leeg op de enige pagina waarvoor deze field group geldt. Er is geen tweede post die de waarde alsnog vult, dus het veld wordt nergens gebruikt en houdt onnodig ruimte bezet in de editor.', 'action' => 'Controleer of het veld nog nodig is; zo niet, verwijder het uit de field group en haal daarna de eventuele verwijzing uit het template.' ],
 
         // ── Grid (us_header / us_grid_layout) ─────────────────────────────
 
@@ -3185,8 +3200,8 @@ function aspera_dashboard_widget_render(): void {
         'db_tables'        => 'Database Tabellen',
         'nav'              => 'Navigatiemenu\'s',
         'taxonomy'         => 'Taxonomieën',
-        'acf_fields'       => 'ACF Field Groups',
-        'meta_orphaned'    => 'Orphaned ACF Meta',
+        'acf_fields'       => 'SCF Field Groups',
+        'meta_orphaned'    => 'Orphaned SCF Meta',
         'options_orphaned' => 'Verweesde Options',
         'theme_check'      => 'Thema\'s',
         'wp_settings'      => 'WP Core configuratie',
@@ -4422,7 +4437,7 @@ function aspera_dashboard_widget_script(): void {
                 } else if (fix.action === 'delete_orphaned_plugin_meta') {
                     msg += fix.count + ' postmeta-rij(en) met prefix "' + fix.prefix + '" worden verwijderd (herkomst: ' + (fix.plugin_slug || 'onbekend') + ', plugin inactief).';
                 } else if (fix.action === 'delete_cptui_data') {
-                    msg += (fix.description || 'Option "cptui_post_types" wordt verwijderd uit wp_options.') + '\n\nCPTUI-plugin is inactief; ACF blijft leidend voor de post type-registratie.';
+                    msg += (fix.description || 'Option "cptui_post_types" wordt verwijderd uit wp_options.') + '\n\nCPTUI-plugin is inactief; SCF blijft leidend voor de post type-registratie.';
                 } else {
                     msg += 'Actie: ' + fix.action + '\nAttribuut: ' + fix.attribute;
                     if (fix.value) msg += '\nWaarde: ' + fix.value;
@@ -4651,7 +4666,7 @@ add_action( 'rest_api_init', function () {
 
     /**
      * GET /wp-json/aspera/v1/acf/group/{id}
-     * Geeft ACF field group terug als schone JSON:
+     * Geeft SCF field group terug als schone JSON:
      * naam, key, type, choices en conditional_logic per veld.
      */
     register_rest_route( 'aspera/v1', '/acf/group/(?P<id>\d+)', [
@@ -4660,7 +4675,7 @@ add_action( 'rest_api_init', function () {
         'callback'            => function ( WP_REST_Request $req ) {
 
             if ( ! function_exists( 'acf_get_fields' ) ) {
-                return new WP_Error( 'acf_missing', 'ACF is niet actief.', [ 'status' => 500 ] );
+                return new WP_Error( 'acf_missing', 'SCF is niet actief.', [ 'status' => 500 ] );
             }
 
             $fields = acf_get_fields( (int) $req['id'] );
@@ -4683,7 +4698,7 @@ add_action( 'rest_api_init', function () {
 
     /**
      * GET /wp-json/aspera/v1/acf/validate/{id}
-     * Valideert een ACF field group op veelvoorkomende structuurfouten:
+     * Valideert een SCF field group op veelvoorkomende structuurfouten:
      * - Gebroken conditional logic references (verwijzing naar niet-bestaande field key)
      * - Gemengde choice key types (int én string in dezelfde choices-array)
      * - Ontbrekende veldnamen (exclusief tab-velden)
@@ -4695,7 +4710,7 @@ add_action( 'rest_api_init', function () {
         'callback'            => function ( WP_REST_Request $req ) {
 
             if ( ! function_exists( 'acf_get_fields' ) ) {
-                return new WP_Error( 'acf_missing', 'ACF is niet actief.', [ 'status' => 500 ] );
+                return new WP_Error( 'acf_missing', 'SCF is niet actief.', [ 'status' => 500 ] );
             }
 
             $result = aspera_validate_acf_group( (int) $req['id'] );
@@ -4705,12 +4720,13 @@ add_action( 'rest_api_init', function () {
             }
 
             if ( empty( $result['issues'] ) ) {
-                return [ 'status' => 'ok', 'field_count' => count( $result['fields'] ) ];
+                return [ 'status' => 'ok', 'field_count' => count( $result['fields'] ), 'checked_count' => $result['checked_count'] ];
             }
 
             return [
                 'status'      => 'issues_found',
                 'field_count' => count( $result['fields'] ),
+                'checked_count' => $result['checked_count'],
                 'issues'      => $result['issues'],
             ];
         },
@@ -4718,7 +4734,7 @@ add_action( 'rest_api_init', function () {
 
     /**
      * GET /wp-json/aspera/v1/acf/validate/all
-     * Aggregeert /acf/validate/{id} over alle actieve ACF field groups.
+     * Aggregeert /acf/validate/{id} over alle actieve SCF field groups.
      * Geeft violations terug per group met post_id voor directe navigatie naar de editor.
      */
     register_rest_route( 'aspera/v1', '/acf/validate/all', [
@@ -4727,7 +4743,7 @@ add_action( 'rest_api_init', function () {
         'callback'            => function ( WP_REST_Request $req ) {
 
             if ( ! function_exists( 'acf_get_fields' ) ) {
-                return new WP_Error( 'acf_missing', 'ACF is niet actief.', [ 'status' => 500 ] );
+                return new WP_Error( 'acf_missing', 'SCF is niet actief.', [ 'status' => 500 ] );
             }
 
             $groups = get_posts( [
@@ -4739,6 +4755,7 @@ add_action( 'rest_api_init', function () {
             // Groepen die alleen in Local JSON of PHP bestaan hebben geen post.
             $db_keys     = wp_list_pluck( $groups, 'post_name' );
             $local_count = 0;
+            $field_count = 0;
             foreach ( acf_get_field_groups() as $lg ) {
                 if ( empty( $lg['active'] ) || ! empty( $lg['ID'] ) || in_array( $lg['key'], $db_keys, true ) ) continue;
                 $groups[] = (object) [ 'ID' => 0, 'post_title' => $lg['title'], 'post_content' => '', 'group_key' => $lg['key'] ];
@@ -4758,6 +4775,7 @@ add_action( 'rest_api_init', function () {
             foreach ( $groups as $group ) {
                 $result = aspera_validate_acf_group( $group->ID ?: $group->group_key );
                 if ( empty( $result['fields'] ) ) continue;
+                $field_count += $result['checked_count'];
 
                 foreach ( $result['issues'] as $issue ) {
                     $t     = $issue['type'];
@@ -4815,13 +4833,14 @@ add_action( 'rest_api_init', function () {
                 'violations'  => $violations,
                 'group_count' => $group_count,
                 'local_group_count' => $local_count,
+                'checked_field_count' => $field_count,
             ];
         },
     ] );
 
     /**
      * GET /wp-json/aspera/v1/acf/post/{id}
-     * Geeft alle ACF-veldwaarden van een post terug.
+     * Geeft alle SCF-veldwaarden van een post terug.
      * Compact alternatief voor wp_get_post_snapshot.
      */
     register_rest_route( 'aspera/v1', '/acf/post/(?P<id>\d+)', [
@@ -4830,13 +4849,13 @@ add_action( 'rest_api_init', function () {
         'callback'            => function ( WP_REST_Request $req ) {
 
             if ( ! function_exists( 'get_fields' ) ) {
-                return new WP_Error( 'acf_missing', 'ACF is niet actief.', [ 'status' => 500 ] );
+                return new WP_Error( 'acf_missing', 'SCF is niet actief.', [ 'status' => 500 ] );
             }
 
             $fields = get_fields( (int) $req['id'] );
 
             if ( $fields === false || $fields === null ) {
-                return new WP_Error( 'not_found', 'Post niet gevonden of geen ACF-velden.', [ 'status' => 404 ] );
+                return new WP_Error( 'not_found', 'Post niet gevonden of geen SCF-velden.', [ 'status' => 404 ] );
             }
 
             return $fields ?: new WP_REST_Response( [], 200 );
@@ -4883,6 +4902,63 @@ add_action( 'rest_api_init', function () {
             update_option( 'aspera_passport', wp_json_encode( $passport ), false );
             update_option( 'aspera_passport_stale', '0', false );
             return $passport;
+        },
+    ] );
+
+    /**
+     * GET /wp-json/aspera/v1/checklist
+     * Stand van de handmatige lanceer-checklist, alleen-lezen. Afvinken gebeurt uitsluitend
+     * in wp-admin; het endpoint telt niet mee in /site/audit.
+     *
+     * Parameter status (optioneel): checked, open of ignored. Filtert alleen de items;
+     * de samenvatting gaat altijd over de hele lijst.
+     */
+    register_rest_route( 'aspera/v1', '/checklist', [
+        'methods'             => 'GET',
+        'permission_callback' => 'aspera_check_key',
+        'args'                => [
+            'status' => [
+                'type'              => 'string',
+                'enum'              => [ 'checked', 'open', 'ignored' ],
+                'validate_callback' => 'rest_validate_request_arg',
+            ],
+        ],
+        'callback'            => function ( WP_REST_Request $req ) {
+            $state    = aspera_checklist_state();
+            $progress = aspera_checklist_progress( $state );
+            $filter   = (string) $req->get_param( 'status' );
+
+            $items = [];
+            foreach ( aspera_checklist_definition() as $category => $cat_items ) {
+                foreach ( $cat_items as $key => $label ) {
+                    // Genegeerd gaat voor aangevinkt, net als in de telling op de pagina.
+                    $status = isset( $state['ignored'][ $key ] ) ? 'ignored'
+                        : ( isset( $state['checked'][ $key ] ) ? 'checked' : 'open' );
+                    if ( $filter !== '' && $status !== $filter ) continue;
+                    $items[] = [
+                        'key'      => $key,
+                        'label'    => $label,
+                        'category' => $category,
+                        'status'   => $status,
+                    ];
+                }
+            }
+
+            return [
+                'ever_saved'        => $state['saved_at'] !== '',
+                'saved_at'          => $state['saved_at'] !== '' ? $state['saved_at'] : null,
+                'saved_version'     => $state['version'] !== '' ? $state['version'] : null,
+                'checklist_version' => ASPERA_CHECKLIST_VERSION,
+                'progress_percent'  => $progress['pct'],
+                'counts'            => [
+                    'total'   => $progress['total'],
+                    'checked' => $progress['done'],
+                    'open'    => $progress['relevant'] - $progress['done'],
+                    'ignored' => $progress['ignored'],
+                ],
+                'filter'            => $filter !== '' ? $filter : null,
+                'items'             => $items,
+            ];
         },
     ] );
 
@@ -5089,15 +5165,15 @@ add_action( 'rest_api_init', function () {
 
     /**
      * GET /wp-json/aspera/v1/meta/validate
-     * Detecteert verweesde ACF meta_key rijen in wp_postmeta.
+     * Detecteert verweesde SCF meta_key rijen in wp_postmeta.
      *
      * Scope: alleen meta_keys waarvan de bijbehorende _-referentie het patroon
-     * 'field_*' volgt — dit garandeert ACF-herkomst. Meta van WPBakery, Impreza,
+     * 'field_*' volgt — dit garandeert SCF-herkomst. Meta van WPBakery, Impreza,
      * WooCommerce en andere plugins valt volledig buiten scope.
      *
      * Output per orphaned key:
      * - meta_key     : de veldslug
-     * - field_key    : de ACF field key (field_xxx) die niet meer actief is
+     * - field_key    : de SCF field key (field_xxx) die niet meer actief is
      * - rows         : aantal rijen in wp_postmeta
      * - advies       : 'verwijderen na akkoord'
      */
@@ -5107,7 +5183,7 @@ add_action( 'rest_api_init', function () {
         'callback'            => function ( WP_REST_Request $req ) {
             global $wpdb;
 
-            // 1. Actieve ACF field keys ophalen uit post_name van acf-field posts
+            // 1. Actieve SCF field keys ophalen uit post_name van acf-field posts
             //    (post_name = field key zoals field_62c1766c295ed;
             //     post_excerpt = veldslug zoals bu_cpt_links_1)
             //    ID en post_parent zijn nodig om subvelden van repeaters en flexible
@@ -5128,7 +5204,7 @@ add_action( 'rest_api_init', function () {
                 $field_by_id[ (int) $af['ID'] ] = $af;
             }
 
-            // 2. Alle meta_keys met ACF-herkomst ophalen:
+            // 2. Alle meta_keys met SCF-herkomst ophalen:
             //    - niet _ prefixed
             //    - hebben een corresponderende _meta_key met waarde 'field_*'
             $rows = $wpdb->get_results(
@@ -5180,7 +5256,7 @@ add_action( 'rest_api_init', function () {
 
                 if ( isset( $active_field_slugs[ $key ] ) ) {
                     // Een veld met deze slug bestaat nog, maar de _-referentie wijst naar
-                    // een field key die niet meer bestaat. De data is bruikbaar zolang ACF
+                    // een field key die niet meer bestaat. De data is bruikbaar zolang SCF
                     // op naam terugvalt; de referentie zelf is verouderd.
                     $stale_refs[] = [
                         'meta_key'  => $key,
@@ -5191,7 +5267,7 @@ add_action( 'rest_api_init', function () {
                     continue;
                 }
 
-                // Orphaned: field_key bestaat niet meer in actieve ACF velden
+                // Orphaned: field_key bestaat niet meer in actieve SCF velden
                 $row_count = $count_rows( $key );
 
                 $orphaned[] = [
@@ -5222,9 +5298,9 @@ add_action( 'rest_api_init', function () {
 
     /**
      * GET /wp-json/aspera/v1/options/validate
-     * Detecteert verweesde ACF option page data in wp_options.
+     * Detecteert verweesde SCF option page data in wp_options.
      *
-     * Vergelijkt _options_opt_* referenties met actieve ACF field keys.
+     * Vergelijkt _options_opt_* referenties met actieve SCF field keys.
      * Keys waarvan de field_key niet meer bestaat zijn orphaned.
      * Groepeert per option page prefix en toont of de option page zelf nog actief is.
      */
@@ -5234,7 +5310,7 @@ add_action( 'rest_api_init', function () {
         'callback'            => function ( WP_REST_Request $req ) {
             global $wpdb;
 
-            // 1. Actieve ACF field keys
+            // 1. Actieve SCF field keys
             //    DB + Local JSON/PHP (v3.26.1), zie aspera_acf_active_fields().
             $active_field_keys = array_values( array_filter( array_column( aspera_acf_active_fields(), 'field_key' ) ) );
 
@@ -5243,7 +5319,7 @@ add_action( 'rest_api_init', function () {
             $active_slugs = aspera_acf_active_options_page_slugs();
 
             // 3. Alle _options_* referenties met field_* waarden.
-            //    Filter op option_value LIKE 'field_%' garandeert ACF-herkomst,
+            //    Filter op option_value LIKE 'field_%' garandeert SCF-herkomst,
             //    dus we hoeven het naam-patroon niet aan opt_-prefix te koppelen.
             //    Dat vangt ook suffix-stijl velden (bv. address_opt_contact)
             //    en _core/_header/_footer-velden buiten een opt_-prefix.
@@ -5687,8 +5763,8 @@ add_action( 'rest_api_init', function () {
 
     /**
      * GET /wp-json/aspera/v1/cpt/validate
-     * Valideert ACF-geregistreerde custom post types:
-     * - supports vs. publicly_queryable consistentie
+     * Valideert SCF-geregistreerde custom post types:
+     * - title-support, menu-instelling, rechten en labels
      * - CPTUI leftover data in wp_options
      */
     register_rest_route( 'aspera/v1', '/cpt/validate', [
@@ -5705,7 +5781,7 @@ add_action( 'rest_api_init', function () {
             $cptui_leftover       = ! empty( $cptui_data );
             $cptui_plugin_active  = in_array( 'custom-post-type-ui', aspera_get_plugin_slugs()['active'], true );
 
-            // ── 2. ACF-geregistreerde CPTs ophalen ────────────────────────
+            // ── 2. SCF-geregistreerde CPTs ophalen ────────────────────────
             $acf_posts = get_posts( [
                 'post_type'      => 'acf-post-type',
                 'post_status'    => 'publish',
@@ -5731,17 +5807,6 @@ add_action( 'rest_api_init', function () {
                 $acf_slugs[]     = $slug;
                 $post_violations  = [];
                 $post_observations = [];
-
-                // Regel: geen frontend → alleen 'title' in supports
-                if ( ! $publicly_queryable ) {
-                    $extra = array_diff( $supports, [ 'title' ] );
-                    if ( ! empty( $extra ) ) {
-                        $post_violations[] = [
-                            'rule'   => 'unexpected_supports',
-                            'detail' => '"' . $slug . '" — publicly_queryable is false maar supports bevat: ' . implode( ', ', array_values( $extra ) ),
-                        ];
-                    }
-                }
 
                 // Regel: wél frontend → title altijd verplicht
                 if ( $publicly_queryable && ! in_array( 'title', $supports, true ) ) {
@@ -5791,7 +5856,7 @@ add_action( 'rest_api_init', function () {
                 if ( ! empty( $empty_labels ) ) {
                     $post_violations[] = [
                         'rule'   => 'empty_labels',
-                        'detail' => 'Verplichte labels zijn leeg: ' . implode( ', ', $empty_labels ) . ' — gebruik de ACF genereerknop',
+                        'detail' => 'Verplichte labels zijn leeg: ' . implode( ', ', $empty_labels ) . ' — gebruik de SCF genereerknop',
                     ];
                 }
 
@@ -5822,7 +5887,7 @@ add_action( 'rest_api_init', function () {
                 $cpt_overview[] = $cpt_entry;
             }
 
-            // ── 3. CPTUI-slugs die niet in ACF staan (echte leftover) ─────
+            // ── 3. CPTUI-slugs die niet in SCF staan (echte leftover) ─────
             $cptui_orphans = [];
             if ( $cptui_leftover && is_array( $cptui_data ) ) {
                 foreach ( array_keys( $cptui_data ) as $cptui_slug ) {
@@ -5834,7 +5899,7 @@ add_action( 'rest_api_init', function () {
 
             // Fix alleen aanbieden als CPTUI zelf niet meer actief is — anders
             // registreert CPTUI zelf nog post_types via deze option (met name
-            // de orphan-slugs die niet ook door ACF gedekt worden) en zou
+            // de orphan-slugs die niet ook door SCF gedekt worden) en zou
             // verwijdering live functionaliteit kunnen deregistreren.
             $cptui_fix = null;
             if ( $cptui_leftover && ! $cptui_plugin_active ) {
@@ -5843,7 +5908,7 @@ add_action( 'rest_api_init', function () {
                     'action'      => 'delete_cptui_data',
                     'plugin_slug' => 'custom-post-type-ui',
                     'description' => 'Option "cptui_post_types" verwijderen uit wp_options'
-                                      . ( ! empty( $cptui_orphans ) ? ' (' . count( $cptui_orphans ) . ' slug(s) niet in ACF: ' . implode( ', ', $cptui_orphans ) . ')' : '' ),
+                                      . ( ! empty( $cptui_orphans ) ? ' (' . count( $cptui_orphans ) . ' slug(s) niet in SCF: ' . implode( ', ', $cptui_orphans ) . ')' : '' ),
                 ];
             }
 
@@ -6006,14 +6071,14 @@ add_action( 'rest_api_init', function () {
     /**
      * GET /wp-json/aspera/v1/taxonomy/validate
      * Detecteert verweesde taxonomieën: taxonomieën die in de database bestaan
-     * maar niet meer geregistreerd zijn door een actieve plugin, theme of ACF.
+     * maar niet meer geregistreerd zijn door een actieve plugin, theme of SCF.
      *
      * Per taxonomy wordt gecontroleerd:
      * 1. taxonomy_exists() — definitieve registratie-check via WordPress
      * 2. post_content referenties (templates, pages, blocks, headers, grids)
      * 3. post_excerpt referenties (us_grid_layout JSON)
-     * 4. ACF field group locatieregels
-     * 5. ACF taxonomy-type velden
+     * 4. SCF field group locatieregels
+     * 5. SCF taxonomy-type velden
      * 6. Nav menu items (links naar term archives)
      * 7. Theme bestanden (functions.php, style.css, custom.css)
      * 8. Term relationships → bestaan de gekoppelde posts nog?
@@ -6548,9 +6613,10 @@ add_action( 'rest_api_init', function () {
 
                 // cpt/validate
                 'empty_labels'                => 'error',
-                'unexpected_supports'         => 'warning',
                 'missing_title_support'       => 'error',
                 'nav_menus_no_frontend'       => 'warning',
+                'nav_menus_missing_frontend'  => 'observation',
+                'custom_permissions'          => 'observation',
                 'cptui_leftover'              => 'warning',
 
                 // db/tables/validate
@@ -6758,7 +6824,7 @@ add_action( 'rest_api_init', function () {
                     $cptui_entry = [
                         'rule'     => 'cptui_leftover',
                         'severity' => 'warning',
-                        'detail'   => 'CPTUI data aanwezig in wp_options terwijl ACF leidend is',
+                        'detail'   => 'CPTUI data aanwezig in wp_options terwijl SCF leidend is',
                     ];
                     if ( ! empty( $cpt['cptui_fix'] ) ) $cptui_entry['proposed_fix'] = $cpt['cptui_fix'];
                     $cpt_violations[] = $cptui_entry;
@@ -6903,7 +6969,7 @@ add_action( 'rest_api_init', function () {
                 'error'           => $tax['_error'] ?? null,
             ];
 
-            // 17. ACF field group validate (alle groups)
+            // 17. SCF field group validate (alle groups)
             $acf_val              = $call( 'acf/validate/all' );
             $acf_field_violations = [];
             if ( ! isset( $acf_val['_error'] ) ) {
@@ -6926,7 +6992,7 @@ add_action( 'rest_api_init', function () {
                 'error'           => $acf_val['_error'] ?? null,
             ];
 
-            // 18. Orphaned ACF meta
+            // 18. Orphaned SCF meta
             $meta_val        = $call( 'meta/validate' );
             $meta_violations = [];
             if ( ! isset( $meta_val['_error'] ) ) {
@@ -7674,10 +7740,10 @@ add_action( 'rest_api_init', function () {
         },
     ] );
 
-    // ── ACF Fields endpoints ─────────────────────────────────────────────────
+    // ── SCF Fields endpoints ─────────────────────────────────────────────────
 
     /**
-     * Formatteert een ACF-veld naar compact JSON.
+     * Formatteert een SCF-veld naar compact JSON.
      */
     function aspera_format_acf_field( array $f ): array {
         $props_whitelist = [
@@ -7743,7 +7809,7 @@ add_action( 'rest_api_init', function () {
         'callback'            => function ( WP_REST_Request $req ) {
 
             if ( ! function_exists( 'acf_get_field_groups' ) || ! function_exists( 'acf_get_fields' ) ) {
-                return new WP_Error( 'acf_missing', 'ACF is niet actief.', [ 'status' => 500 ] );
+                return new WP_Error( 'acf_missing', 'SCF is niet actief.', [ 'status' => 500 ] );
             }
 
             $filter_post_type = $req->get_param( 'post_type' );
@@ -7827,7 +7893,7 @@ add_action( 'rest_api_init', function () {
         'callback'            => function ( WP_REST_Request $req ) {
 
             if ( ! function_exists( 'acf_get_field_groups' ) || ! function_exists( 'acf_update_field' ) ) {
-                return new WP_Error( 'acf_missing', 'ACF is niet actief.', [ 'status' => 500 ] );
+                return new WP_Error( 'acf_missing', 'SCF is niet actief.', [ 'status' => 500 ] );
             }
 
             $body     = $req->get_json_params();
@@ -7979,7 +8045,7 @@ add_action( 'rest_api_init', function () {
         'callback'            => function ( WP_REST_Request $req ) {
 
             if ( ! function_exists( 'acf_get_field_group' ) || ! function_exists( 'acf_update_field' ) ) {
-                return new WP_Error( 'acf_missing', 'ACF is niet actief.', [ 'status' => 500 ] );
+                return new WP_Error( 'acf_missing', 'SCF is niet actief.', [ 'status' => 500 ] );
             }
 
             $body            = $req->get_json_params();
@@ -8155,7 +8221,7 @@ add_action( 'rest_api_init', function () {
 
     /**
      * POST /wp-json/aspera/v1/acf/fields/migrate
-     * Hernoemt een ACF-veld én migreert alle bestaande verwijzingen:
+     * Hernoemt een SCF-veld én migreert alle bestaande verwijzingen:
      * field-definitie, postmeta-keys, wp_options-names, post_content,
      * us_grid_layout post_excerpt, en serialized blobs in usof_options_* / theme_mods_*.
      *
@@ -8177,7 +8243,7 @@ add_action( 'rest_api_init', function () {
             global $wpdb;
 
             if ( ! function_exists( 'acf_get_field' ) || ! function_exists( 'acf_update_field' ) ) {
-                return new WP_Error( 'acf_missing', 'ACF is niet actief.', [ 'status' => 500 ] );
+                return new WP_Error( 'acf_missing', 'SCF is niet actief.', [ 'status' => 500 ] );
             }
 
             $body      = $req->get_json_params();
@@ -8218,7 +8284,7 @@ add_action( 'rest_api_init', function () {
                 'errors'    => [],
             ];
 
-            // Conflict-check: postmeta, options en bestaand ACF-veld met new_name
+            // Conflict-check: postmeta, options en bestaand SCF-veld met new_name
             $conflict_pm = (int) $wpdb->get_var( $wpdb->prepare(
                 "SELECT COUNT(*) FROM $pm WHERE meta_key IN (%s, %s)",
                 $new_name, '_' . $new_name
