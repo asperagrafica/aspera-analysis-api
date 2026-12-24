@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.1.3
+ * Version: 4.1.4
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.1.3' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.1.4' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -458,7 +458,7 @@ function aspera_custom_theme_active(): bool {
  * ─── AIOS-contract ───────────────────────────────────────────────────────────
  * De AIOS-specifieke namen van de categorie `security` op één plek.
  * Geverifieerd tegen All-In-One Security 5.5.1
- * (`classes/wp-security-configure-settings.php`, `classes/wp-security-file-scanner.php`).
+ * (`classes/wp-security-configure-settings.php`).
  * `probe_key` moet in de config-array bestaan; ontbreekt hij, dan degradeert de
  * categorie naar één observation in plaats van onjuiste meldingen.
  */
@@ -653,24 +653,6 @@ function aspera_security_rules(): array {
             'label' => 'AIOS-firewallconfig niet leesbaar',
             'explanation' => 'De PHP-firewallinstellingen van AIOS staan in uploads/aios/firewall-rules/settings.php. Dat bestand ontbreekt of is niet te lezen, waardoor de firewall-onderdelen van de baseline niet te controleren zijn.',
             'action' => 'AIOS > Firewall openen en de instellingen een keer opslaan, zodat AIOS het bestand opnieuw schrijft.',
-        ],
-        'security_fcd_interval_too_long' => [
-            'severity' => 'warning', 'tab' => 'aiowpsec_filescan&tab=file-change-detect',
-            'label' => 'File change detection scant te weinig',
-            'explanation' => 'De scan draait minder vaak dan wekelijks, waardoor een hack weken onopgemerkt kan blijven.',
-            'action' => 'AIOS > Scanner > File change detection > Scan time interval op maximaal 1 week.',
-        ],
-        'security_fcd_email_disabled' => [
-            'severity' => 'warning', 'tab' => 'aiowpsec_filescan&tab=file-change-detect',
-            'label' => 'Geen mail bij bestandswijziging',
-            'explanation' => 'De scan draait, maar niemand krijgt bericht als er iets verandert.',
-            'action' => 'AIOS > Scanner > File change detection > "Send an email when a file change is detected" aan, met een adres.',
-        ],
-        'security_fcd_theme_excluded' => [
-            'severity' => 'critical', 'tab' => 'aiowpsec_filescan&tab=file-change-detect',
-            'label' => 'Thema valt buiten de file change detection',
-            'explanation' => 'AIOS behandelt elke uitsluiting als stuk tekst ergens in het pad. Een uitsluiting of een genegeerd bestandstype raakt hier het actieve thema, zodat wijzigingen daarin niet gemeld worden.',
-            'action' => 'AIOS > Scanner > File change detection > de genoemde uitsluiting of het bestandstype verwijderen.',
         ],
     ];
 }
@@ -5014,6 +4996,8 @@ add_action( 'rest_api_init', function () {
             // WP Consent API: standaard-API voor cookietoestemming, door consent- en statistiekplugins
             // (o.a. WPConsent, Burst) gebruikt om toestemming door te geven; ondersteunend, geen extra plugin
             $whitelist_slugs[] = 'wp-consent-api';
+            // WPConsent: Pro staat in een eigen map (wpconsent-premium) en telt gelijk aan de gratis variant
+            $whitelist_slugs[] = 'wpconsent-premium';
 
             $known_status = [];
             foreach ( $essential as $slug => $name ) {
@@ -5057,6 +5041,11 @@ add_action( 'rest_api_init', function () {
                         $known_status[] = [ 'name' => $name . ' of Secure Custom Fields', 'slug' => $slug, 'status' => 'not_installed' ];
                     }
                     continue;
+                }
+
+                // WPConsent: gratis of Pro volstaat. Rapporteer Pro zolang de gratis variant ontbreekt.
+                if ( $slug === 'wpconsent-cookies-banner-privacy-suite' && ! isset( $installed[ $slug ] ) && isset( $installed['wpconsent-premium'] ) ) {
+                    $slug = 'wpconsent-premium';
                 }
 
                 if ( ! isset( $installed[ $slug ] ) ) {
@@ -5419,7 +5408,7 @@ add_action( 'rest_api_init', function () {
                 // (gratis + Pro-variant), de eerste slug is leidend voor de fix-actie.
                 'duplicator'  => [ 'plugin' => 'Duplicator', 'slug' => [ 'duplicator', 'duplicator-pro' ] ],
                 // installed_only: true — alleen flaggen als plugin volledig niet geïnstalleerd is (actief én inactief zijn OK)
-                'wpconsent'   => [ 'plugin' => 'WPConsent', 'slug' => 'wpconsent-cookies-banner-privacy-suite', 'installed_only' => true ],
+                'wpconsent'   => [ 'plugin' => 'WPConsent', 'slug' => [ 'wpconsent-cookies-banner-privacy-suite', 'wpconsent-premium' ], 'installed_only' => true ],
             ];
 
             // Tabelpatronen van bekende essentiële of veelgebruikte plugins — niet flaggen
@@ -6089,12 +6078,13 @@ add_action( 'rest_api_init', function () {
             ];
 
             // ── Taxonomieën overslaan zolang plugin geïnstalleerd is (actief of inactief) ──
+            // De waarde mag een array zijn (gratis + Pro-variant).
             $skip_if_installed = [
-                'wpconsent_category' => 'wpconsent-cookies-banner-privacy-suite',
+                'wpconsent_category' => [ 'wpconsent-cookies-banner-privacy-suite', 'wpconsent-premium' ],
             ];
             $tax_installed_slugs = aspera_get_plugin_slugs()['installed'];
             foreach ( $skip_if_installed as $tax => $plugin_slug ) {
-                if ( in_array( $plugin_slug, $tax_installed_slugs, true ) ) {
+                if ( array_intersect( (array) $plugin_slug, $tax_installed_slugs ) ) {
                     $skip_taxonomies[] = $tax;
                 }
             }
@@ -7471,44 +7461,6 @@ add_action( 'rest_api_init', function () {
                         }
                         if ( ! $bl_on ) {
                             $sec_add( 'security_baseline_setting_off', $bl_key . ' staat uit: ' . $bl['label'] );
-                        }
-                    }
-
-                    // File change detection is niet verplicht; alleen als de scan aan staat:
-                    // interval, mail en bereik. Gevonden wijzigingen worden bewust niet gemeld.
-                    if ( $aios_on( 'aiowps_enable_automated_fcd_scan' ) ) {
-                        $fcd_freq  = max( 1, abs( (int) ( $aios_cfg['aiowps_fcd_scan_frequency'] ?? 4 ) ) );
-                        $fcd_unit  = (string) ( $aios_cfg['aiowps_fcd_scan_interval'] ?? '2' ); // 0 uren, 1 dagen, 2 weken
-                        $fcd_hours = $fcd_freq * ( [ '0' => 1, '1' => 24 ][ $fcd_unit ] ?? 168 );
-                        if ( $fcd_hours > 168 ) {
-                            $unit_label = [ '0' => 'uur', '1' => 'dag(en)' ][ $fcd_unit ] ?? 'week/weken';
-                            $sec_add( 'security_fcd_interval_too_long', 'Scan elke ' . $fcd_freq . ' ' . $unit_label . ' (' . $fcd_hours . ' uur), verwacht maximaal 1 week (168 uur)' );
-                        }
-
-                        if ( ! $aios_on( 'aiowps_send_fcd_scan_email' ) || trim( (string) ( $aios_cfg['aiowps_fcd_scan_email_address'] ?? '' ) ) === '' ) {
-                            $sec_add( 'security_fcd_email_disabled', 'aiowps_send_fcd_scan_email staat uit of aiowps_fcd_scan_email_address is leeg' );
-                        }
-
-                        // AIOS scant vanaf ABSPATH en sluit uit op deeltekst van het
-                        // relatieve pad (strpos), dus dezelfde test op een themabestand.
-                        $abs_norm   = trailingslashit( wp_normalize_path( ABSPATH ) );
-                        $theme_norm = trailingslashit( wp_normalize_path( get_stylesheet_directory() ) );
-                        if ( strpos( $theme_norm, $abs_norm ) !== 0 ) {
-                            $sec_add( 'security_fcd_theme_excluded', 'Thema staat buiten ABSPATH (' . $theme_norm . '); AIOS scant alleen vanaf ' . $abs_norm );
-                        } else {
-                            $theme_probe = substr( $theme_norm, strlen( $abs_norm ) ) . 'functions.php';
-                            $fcd_lines   = function ( string $key ) use ( $aios_cfg ): array {
-                                return array_values( array_filter( array_map( 'trim', preg_split( '/\R/', (string) ( $aios_cfg[ $key ] ?? '' ) ) ), 'strlen' ) );
-                            };
-                            foreach ( $fcd_lines( 'aiowps_fcd_exclude_files' ) as $excl ) {
-                                if ( strpos( $theme_probe, $excl ) !== false ) {
-                                    $sec_add( 'security_fcd_theme_excluded', 'Uitsluiting "' . $excl . '" raakt ' . $theme_probe );
-                                }
-                            }
-                            $bad_types = array_intersect( [ 'php', 'js', 'css' ], array_map( 'strtolower', $fcd_lines( 'aiowps_fcd_exclude_filetypes' ) ) );
-                            if ( $bad_types ) {
-                                $sec_add( 'security_fcd_theme_excluded', 'Genegeerde bestandstypen: ' . implode( ', ', $bad_types ) );
-                            }
                         }
                     }
                 }
