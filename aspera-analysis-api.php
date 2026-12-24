@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.1.4
+ * Version: 4.2.0
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.1.4' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.2.0' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -1705,10 +1705,214 @@ function aspera_admin_page_render(): void {
     echo '<div class="wrap" id="aspera-audit-page">';
     echo '<h1>AsperAi Site Tools</h1>';
     echo '<p class="description">Diagnostisch hulpmiddel voor WordPress-sites</p>';
+    aspera_pagespeed_render();
     aspera_dashboard_widget_render();
     aspera_session_token_render();
     aspera_admin_page_pdf_export();
     echo '</div>';
+}
+
+// ── Laadsnelheid (Lighthouse via PageSpeed Insights) ─────────────────────────
+// De browser van de beheerder vraagt de score rechtstreeks op bij Google en
+// alleen na een klik. De server bewaart enkel de uitkomst: geen cron, geen
+// uitgaande requests vanuit PHP en niets op de voorkant. Telt niet mee in de
+// health score, omdat Lighthouse-scores per meting schommelen.
+// De repo is openbaar: de API-sleutel staat per site in een option (of in de
+// constant ASPERA_PAGESPEED_KEY), nooit in deze code.
+
+const ASPERA_PAGESPEED_OPTION     = 'aspera_pagespeed';
+const ASPERA_PAGESPEED_KEY_OPTION = 'aspera_pagespeed_key';
+
+function aspera_pagespeed_key(): string {
+    if ( defined( 'ASPERA_PAGESPEED_KEY' ) && ASPERA_PAGESPEED_KEY ) {
+        return (string) ASPERA_PAGESPEED_KEY;
+    }
+    return (string) get_option( ASPERA_PAGESPEED_KEY_OPTION, '' );
+}
+
+/**
+ * Opgeslagen scores. Na een domeinwissel (dev naar live) vervallen ze vanzelf,
+ * omdat de gemeten URL dan niet meer de homepage is.
+ */
+function aspera_pagespeed_scores(): array {
+    $raw = get_option( ASPERA_PAGESPEED_OPTION, [] );
+    if ( ! is_array( $raw ) || ( $raw['url'] ?? '' ) !== home_url( '/' ) ) return [];
+    return $raw;
+}
+
+/**
+ * Kleur bij een score, volgens de grenzen van Lighthouse zelf (90 en 50).
+ */
+function aspera_pagespeed_color( ?int $score ): string {
+    if ( $score === null ) return '#72777c';
+    if ( $score >= 90 ) return '#00a32a';
+    return $score >= 50 ? '#dba617' : '#d63638';
+}
+
+function aspera_pagespeed_date( int $timestamp ): string {
+    return $timestamp > 0 ? (string) wp_date( 'd-m-Y H:i', $timestamp ) : 'Nog niet gemeten';
+}
+
+add_action( 'wp_ajax_aspera_pagespeed_save', function () {
+    if ( ! aspera_user_is_administrator() ) {
+        wp_send_json_error( 'Onvoldoende rechten.' );
+    }
+    check_ajax_referer( 'aspera_pagespeed', 'nonce' );
+
+    $strategy = sanitize_key( wp_unslash( $_POST['strategy'] ?? '' ) );
+    $score    = filter_var( wp_unslash( $_POST['score'] ?? '' ), FILTER_VALIDATE_INT, [
+        'options' => [ 'min_range' => 0, 'max_range' => 100 ],
+    ] );
+    if ( ! in_array( $strategy, [ 'mobile', 'desktop' ], true ) || $score === false ) {
+        wp_send_json_error( 'Ongeldige score.' );
+    }
+
+    $now               = time();
+    $data              = aspera_pagespeed_scores();
+    $data['url']       = home_url( '/' );
+    $data[ $strategy ] = [ 'score' => $score, 'time' => $now ];
+    update_option( ASPERA_PAGESPEED_OPTION, $data, false );
+
+    wp_send_json_success( [
+        'score' => $score,
+        'color' => aspera_pagespeed_color( $score ),
+        'date'  => aspera_pagespeed_date( $now ),
+    ] );
+} );
+
+add_action( 'admin_post_aspera_pagespeed_key', function () {
+    if ( ! aspera_user_is_administrator() ) wp_die( 'Geen toegang.', 403 );
+    check_admin_referer( 'aspera_pagespeed_key' );
+    $key = trim( sanitize_text_field( wp_unslash( $_POST['pagespeed_key'] ?? '' ) ) );
+    if ( preg_match( '/^[A-Za-z0-9_\-.]{20,200}$/', $key ) ) {
+        update_option( ASPERA_PAGESPEED_KEY_OPTION, $key, false );
+    }
+    wp_safe_redirect( aspera_admin_page_url() );
+    exit;
+} );
+
+function aspera_pagespeed_render(): void {
+    $key    = aspera_pagespeed_key();
+    $scores = aspera_pagespeed_scores();
+
+    echo '<div class="card" id="aspera-pagespeed" style="max-width:none;margin:12px 0 16px;padding:12px 22px;">';
+    echo '<div style="display:flex;align-items:center;gap:32px;flex-wrap:wrap;">';
+    echo '<strong>Laadsnelheid homepage</strong>';
+    foreach ( [ 'mobile' => 'Mobiel', 'desktop' => 'Desktop' ] as $strategy => $label ) {
+        $score = isset( $scores[ $strategy ]['score'] ) ? (int) $scores[ $strategy ]['score'] : null;
+        echo '<div data-strategy="' . esc_attr( $strategy ) . '" style="display:flex;align-items:center;gap:10px;">';
+        echo '<span class="aspera-ps-score" style="font-size:2.2em;font-weight:800;line-height:1;color:' . esc_attr( aspera_pagespeed_color( $score ) ) . ';">' . esc_html( $score === null ? '?' : (string) $score ) . '</span>';
+        echo '<span><strong>' . esc_html( $label ) . '</strong><br><small class="aspera-ps-date" style="color:#72777c;">' . esc_html( aspera_pagespeed_date( (int) ( $scores[ $strategy ]['time'] ?? 0 ) ) ) . '</small></span>';
+        echo '</div>';
+    }
+    if ( $key !== '' ) {
+        echo '<button type="button" class="button button-secondary" id="aspera-pagespeed-btn" style="margin-left:auto;">&#x21BA;&ensp;Snelheid meten</button>';
+    }
+    echo '</div>';
+    echo '<p id="aspera-pagespeed-status" role="status" style="margin:8px 0 0;font-size:12px;color:#72777c;white-space:pre-line;"></p>';
+
+    if ( ! defined( 'ASPERA_PAGESPEED_KEY' ) || ! ASPERA_PAGESPEED_KEY ) {
+        echo '<details' . ( $key === '' ? ' open' : '' ) . '><summary style="cursor:pointer;font-size:12px;color:#72777c;">API-sleutel ' . ( $key === '' ? 'instellen' : 'wijzigen' ) . '</summary>';
+        echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="margin-top:8px;">';
+        echo '<input type="hidden" name="action" value="aspera_pagespeed_key">';
+        wp_nonce_field( 'aspera_pagespeed_key' );
+        echo '<input type="password" name="pagespeed_key" class="regular-text" autocomplete="new-password" required aria-label="PageSpeed API-sleutel" placeholder="PageSpeed API-sleutel"> ';
+        echo '<button type="submit" class="button">Opslaan</button></form></details>';
+    }
+    echo '</div>';
+
+    if ( $key === '' ) return;
+
+    $config = [
+        'key'   => $key,
+        'url'   => home_url( '/' ),
+        'ajax'  => admin_url( 'admin-ajax.php' ),
+        'nonce' => wp_create_nonce( 'aspera_pagespeed' ),
+    ];
+    ?>
+    <style>@media print { #aspera-pagespeed-btn, #aspera-pagespeed-status, #aspera-pagespeed details { display:none !important; } }</style>
+    <script>
+    (function () {
+        var cfg    = <?php echo wp_json_encode( $config, JSON_HEX_TAG | JSON_HEX_AMP ); ?>;
+        var box    = document.getElementById('aspera-pagespeed');
+        var btn    = document.getElementById('aspera-pagespeed-btn');
+        var status = document.getElementById('aspera-pagespeed-status');
+        var labels = { mobile: 'Mobiel', desktop: 'Desktop' };
+
+        async function fetchScore(strategy) {
+            var query = new URLSearchParams({
+                url: cfg.url, strategy: strategy, category: 'performance', key: cfg.key,
+                fields: 'lighthouseResult(categories/performance/score,runtimeError)'
+            });
+            var ctrl  = new AbortController();
+            var timer = setTimeout(function () { ctrl.abort(); }, 120000);
+            var data;
+            try {
+                var res = await fetch('https://www.googleapis.com/pagespeedonline/v5/runPagespeed?' + query, {
+                    signal: ctrl.signal, credentials: 'omit', referrerPolicy: 'no-referrer'
+                });
+                data = await res.json();
+            } catch (e) {
+                throw new Error(ctrl.signal.aborted ? 'geen antwoord van Google binnen 2 minuten.' : 'Google is niet bereikbaar.');
+            } finally {
+                clearTimeout(timer);
+            }
+            if (data.error) throw new Error(data.error.message || 'onbekende fout van Google.');
+            var lh = data.lighthouseResult || {};
+            if (lh.runtimeError && lh.runtimeError.code && lh.runtimeError.code !== 'NO_ERROR') {
+                throw new Error(lh.runtimeError.message || lh.runtimeError.code);
+            }
+            var raw = lh.categories && lh.categories.performance ? lh.categories.performance.score : null;
+            if (typeof raw !== 'number') throw new Error('Google gaf geen score terug.');
+            return Math.round(raw * 100);
+        }
+
+        async function saveScore(strategy, value) {
+            var saved;
+            try {
+                var post = await fetch(cfg.ajax, {
+                    method: 'POST', credentials: 'same-origin',
+                    body: new URLSearchParams({
+                        action: 'aspera_pagespeed_save', nonce: cfg.nonce,
+                        strategy: strategy, score: value
+                    })
+                });
+                saved = await post.json();
+            } catch (e) {
+                saved = null;
+            }
+            if (!saved || !saved.success) throw new Error('opslaan van de score is mislukt. Herlaad de pagina en probeer het opnieuw.');
+
+            var cell  = box.querySelector('[data-strategy="' + strategy + '"]');
+            var score = cell.querySelector('.aspera-ps-score');
+            score.textContent = saved.data.score;
+            score.style.color = saved.data.color;
+            cell.querySelector('.aspera-ps-date').textContent = saved.data.date;
+        }
+
+        btn.addEventListener('click', async function () {
+            btn.disabled = true;
+            status.style.color = '#72777c';
+            status.textContent = 'Bezig met meten, dit duurt meestal 15 tot 60 seconden...';
+            var errors = [];
+            var strategies = ['mobile', 'desktop'];
+            var results = await Promise.allSettled(strategies.map(fetchScore));
+            // Na elkaar opslaan: gelijktijdige schrijfacties op dezelfde option overschrijven elkaar.
+            for (var i = 0; i < strategies.length; i++) {
+                try {
+                    if (results[i].status === 'rejected') throw results[i].reason;
+                    await saveScore(strategies[i], results[i].value);
+                } catch (e) {
+                    errors.push(labels[strategies[i]] + ': ' + e.message);
+                }
+            }
+            status.style.color = errors.length ? '#d63638' : '#72777c';
+            status.textContent = errors.length ? errors.join('\n') : 'Meting voltooid.';
+            btn.disabled = false;
+        });
+    })();
+    </script>
+    <?php
 }
 
 function aspera_admin_page_pdf_export(): void {
@@ -2207,14 +2411,35 @@ add_action( 'wp_dashboard_setup', function () {
     );
 } );
 
+/**
+ * Lighthouse-scores en checklist-link in de WP-dashboardwidget. Leest alleen de
+ * opgeslagen scores; meten gebeurt op de AsperAi-pagina.
+ */
+function aspera_dashboard_summary_pagespeed(): void {
+    $scores = aspera_pagespeed_scores();
+    echo '<div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:12px;">';
+    echo '<span>Laadsnelheid</span>';
+    foreach ( [ 'mobile' => 'Mobiel', 'desktop' => 'Desktop' ] as $strategy => $label ) {
+        $score = isset( $scores[ $strategy ]['score'] ) ? (int) $scores[ $strategy ]['score'] : null;
+        $title = aspera_pagespeed_date( (int) ( $scores[ $strategy ]['time'] ?? 0 ) );
+        echo '<span title="' . esc_attr( $title ) . '">' . esc_html( $label ) . ' <strong style="font-size:1.4em;color:' . esc_attr( aspera_pagespeed_color( $score ) ) . ';">' . esc_html( $score === null ? '?' : (string) $score ) . '</strong></span>';
+    }
+    echo '</div>';
+}
+
+function aspera_dashboard_summary_checklist_link(): string {
+    return ' <a href="' . esc_url( admin_url( 'admin.php?page=' . ASPERA_CHECKLIST_PAGE_SLUG ) ) . '" class="button">Checklist</a>';
+}
+
 function aspera_dashboard_summary_render(): void {
-    $score    = get_option( 'aspera_audit_score', null );
+    $score    = get_option( 'aspera_audit_score' );
     $summary  = get_option( 'aspera_audit_summary' );
     $data     = is_string( $summary ) ? json_decode( $summary, true ) : [];
 
     if ( $score === false ) {
         echo '<p style="color:#72777c;margin:0;">Nog geen audit uitgevoerd.</p>';
-        echo '<p style="margin:8px 0 0;"><a href="' . esc_url( aspera_admin_page_url() ) . '" class="button">Audit uitvoeren</a></p>';
+        aspera_dashboard_summary_pagespeed();
+        echo '<p style="margin:8px 0 0;"><a href="' . esc_url( aspera_admin_page_url() ) . '" class="button">Audit uitvoeren</a>' . aspera_dashboard_summary_checklist_link() . '</p>';
         return;
     }
 
@@ -2247,7 +2472,9 @@ function aspera_dashboard_summary_render(): void {
     }
     echo '</div>';
 
-    echo '<a href="' . esc_url( aspera_admin_page_url() ) . '" class="button button-primary">Volledig rapport</a>';
+    aspera_dashboard_summary_pagespeed();
+
+    echo '<a href="' . esc_url( aspera_admin_page_url() ) . '" class="button button-primary">Volledig rapport</a>' . aspera_dashboard_summary_checklist_link();
 }
 
 add_action( 'wp_ajax_aspera_refresh_audit', function () {
@@ -3153,8 +3380,8 @@ function aspera_get_rule_context(): array {
 }
 
 function aspera_dashboard_widget_render(): void {
-    $score    = get_option( 'aspera_audit_score',    null );
-    $date_raw = get_option( 'aspera_audit_date',     null );
+    $score    = get_option( 'aspera_audit_score' );
+    $date_raw = get_option( 'aspera_audit_date' );
     $summary  = get_option( 'aspera_audit_summary' );
     $snapshot = get_option( 'aspera_audit_snapshot' );
 
