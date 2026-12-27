@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.2.0
+ * Version: 4.2.1
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.2.0' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.2.1' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -6152,6 +6152,7 @@ add_action( 'rest_api_init', function () {
      * Detecteert ongebruikte navigatiemenu's. Een menu is "in gebruik" als:
      *   1. De slug voorkomt in post_content van de 5 Impreza post types, OF
      *   2. Het menu is toegewezen aan een theme location (nav_menu_locations), OF
+     *      een WPML-vertaling is van een menu op een theme location, OF
      *   3. Het menu is toegewezen aan een nav_menu widget, OF
      *   4. Het menu is het WPBakery-default (eerste alfabetisch) en er bestaan
      *      [us_additional_menu] shortcodes zonder source= attribuut.
@@ -6171,6 +6172,24 @@ add_action( 'rest_api_init', function () {
             // 1. Theme locations
             $locations     = get_nav_menu_locations();
             $located_ids   = is_array( $locations ) ? array_values( array_filter( $locations ) ) : [];
+
+            // 1b. Meertalig (WPML): per location staat alleen het menu van één taal
+            // opgeslagen; op de andere talen toont WPML de vertaling daarvan. Een
+            // vertaling van een menu op een location is dus ook in gebruik.
+            $translated_ids = [];
+            if ( $located_ids && has_filter( 'wpml_object_id' ) ) {
+                $languages = apply_filters( 'wpml_active_languages', null, [ 'skip_missing' => 0 ] );
+                if ( is_array( $languages ) ) {
+                    foreach ( $located_ids as $located_id ) {
+                        foreach ( array_keys( $languages ) as $code ) {
+                            $translated_id = (int) apply_filters( 'wpml_object_id', (int) $located_id, 'nav_menu', false, $code );
+                            if ( $translated_id && $translated_id !== (int) $located_id ) {
+                                $translated_ids[ $translated_id ] = (int) $located_id;
+                            }
+                        }
+                    }
+                }
+            }
 
             // 2. Widget toewijzingen
             $widget_data   = get_option( 'widget_nav_menu', [] );
@@ -6195,6 +6214,9 @@ add_action( 'rest_api_init', function () {
                 if ( in_array( $id, $located_ids, true ) ) {
                     $loc_name = array_search( $id, $locations, true );
                     $used_in[] = 'theme_location:' . $loc_name;
+                } elseif ( isset( $translated_ids[ $id ] ) ) {
+                    $loc_name = array_search( $translated_ids[ $id ], array_map( 'intval', $locations ), true );
+                    $used_in[] = 'theme_location_translation:' . $loc_name;
                 }
 
                 // Widget?
