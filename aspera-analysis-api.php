@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.3.0
+ * Version: 4.3.1
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.3.0' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.3.1' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -1934,6 +1934,8 @@ function aspera_pagespeed_render(): void {
 // De repo is openbaar: er staat geen gedeeld geheim in deze code. Elke site maakt
 // een eigen token. De ontvanger vraagt bij een onbekend token of domein eerst aan
 // het domein zelf of het token klopt (/monitor/verify) en bewaart het daarna.
+// Is REST op de site afgeschermd, dan bewijst een tijdelijk tekstbestand in de
+// uploads-map dat het domein van deze site is. Dat bevat alleen een hash.
 // Uitzetten op een site: define( 'ASPERA_MONITOR', false ); in wp-config.php.
 
 const ASPERA_MONITOR_HUB          = 'factuur.asperagrafica.nl';
@@ -2081,20 +2083,41 @@ function aspera_monitor_collect(): array {
 }
 
 /**
- * Stuurt de melding. Bij een fout volgt één nieuwe poging na een uur; daarna is
- * de melding van de volgende dag aan de beurt.
+ * Tijdelijk controlebestand, op dezelfde manier als bij een SSL-certificaat.
+ * Alleen op de standaardplek, want daar zoekt de ontvanger.
  */
-function aspera_monitor_report( $reason = '' ): bool {
-    if ( ! aspera_monitor_enabled() ) return false;
-    $response = wp_remote_post( 'https://' . ASPERA_MONITOR_HUB . '/wp-json/afa/v1/site-melding', [
+function aspera_monitor_proof_file(): string {
+    $dir = WP_CONTENT_DIR . '/uploads';
+    return is_dir( $dir ) && wp_is_writable( $dir ) ? $dir . '/aspera-monitor.txt' : '';
+}
+
+function aspera_monitor_send( string $body ) {
+    return wp_remote_post( 'https://' . ASPERA_MONITOR_HUB . '/wp-json/afa/v1/site-melding', [
         'timeout'     => 30,
         'redirection' => 0,
         'headers'     => [
             'Content-Type'     => 'application/json',
             'X-Aspera-Monitor' => aspera_monitor_token(),
         ],
-        'body'        => wp_json_encode( aspera_monitor_collect() ),
+        'body'        => $body,
     ] );
+}
+
+/**
+ * Stuurt de melding. Bij een fout volgt één nieuwe poging na een uur; daarna is
+ * de melding van de volgende dag aan de beurt.
+ */
+function aspera_monitor_report( $reason = '' ): bool {
+    if ( ! aspera_monitor_enabled() ) return false;
+    $body     = (string) wp_json_encode( aspera_monitor_collect() );
+    $response = aspera_monitor_send( $body );
+
+    // De ontvanger kon het token niet via REST bevestigen: nog één keer, nu met het controlebestand.
+    $proof = ! is_wp_error( $response ) && (int) wp_remote_retrieve_response_code( $response ) === 403 ? aspera_monitor_proof_file() : '';
+    if ( $proof !== '' && file_put_contents( $proof, hash( 'sha256', aspera_monitor_token() . '|' . aspera_monitor_host() ) ) !== false ) {
+        $response = aspera_monitor_send( $body );
+        wp_delete_file( $proof );
+    }
 
     $code  = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
     $ok    = $code === 200;
