@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.3.3
+ * Version: 4.3.4
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.3.3' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.3.4' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -1988,16 +1988,25 @@ function aspera_monitor_check_token( WP_REST_Request $req ): bool {
 
 /**
  * Beschikbare updates. Leest wat WordPress zelf al ophaalt en vraagt alleen
- * opnieuw op als dat ouder is dan een halve dag.
+ * opnieuw op als dat ouder is dan $max_age, standaard een halve dag.
  */
-function aspera_monitor_updates(): array {
+function aspera_monitor_updates( int $max_age = 12 * HOUR_IN_SECONDS ): array {
     if ( ! function_exists( 'get_plugins' ) ) {
         require_once ABSPATH . 'wp-admin/includes/plugin.php';
     }
-    $fresh = static fn( $t ): bool => is_object( $t ) && (int) ( $t->last_checked ?? 0 ) > time() - 12 * HOUR_IN_SECONDS;
+    $fresh = static fn( $t ): bool => is_object( $t ) && (int) ( $t->last_checked ?? 0 ) > time() - $max_age;
 
-    if ( ! $fresh( get_site_transient( 'update_plugins' ) ) ) wp_update_plugins();
-    if ( ! $fresh( get_site_transient( 'update_core' ) ) ) wp_version_check();
+    $current = get_site_transient( 'update_plugins' );
+    if ( ! $fresh( $current ) ) {
+        // WordPress slaat een controle over als de vorige kort geleden was. Alleen het tijdstip wissen, niet
+        // de lijst: is wordpress.org even niet bereikbaar, dan blijft de laatst bekende stand staan.
+        if ( is_object( $current ) ) {
+            $current->last_checked = 0;
+            set_site_transient( 'update_plugins', $current );
+        }
+        wp_update_plugins();
+    }
+    if ( ! $fresh( get_site_transient( 'update_core' ) ) ) wp_version_check( [], true );
 
     $installed = get_plugins();
     $list      = [];
@@ -2026,7 +2035,7 @@ function aspera_monitor_updates(): array {
 /**
  * Draait een verse audit en stelt de melding samen.
  */
-function aspera_monitor_collect(): array {
+function aspera_monitor_collect( int $updates_max_age = 12 * HOUR_IN_SECONDS ): array {
     $audit = null;
     try {
         aspera_ensure_secret_key();
@@ -2049,7 +2058,7 @@ function aspera_monitor_collect(): array {
 
     $state      = aspera_checklist_state();
     $progress   = aspera_checklist_progress( $state );
-    $updates    = aspera_monitor_updates();
+    $updates    = aspera_monitor_updates( $updates_max_age );
     $scores     = aspera_pagespeed_scores();
     $lighthouse = [];
     foreach ( [ 'mobile', 'desktop' ] as $strategy ) {
@@ -2323,7 +2332,8 @@ add_action( 'rest_api_init', function () {
                 }
                 spawn_cron();
             }
-            return aspera_monitor_collect();
+            // Op verzoek hoort de stand van dit moment: ook de updates opnieuw controleren.
+            return aspera_monitor_collect( 5 * MINUTE_IN_SECONDS );
         },
     ] );
 } );
