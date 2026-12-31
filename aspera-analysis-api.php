@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.2.1
+ * Version: 4.3.0
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.2.1' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.3.0' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -1706,6 +1706,7 @@ function aspera_admin_page_render(): void {
     echo '<h1>AsperAi Site Tools</h1>';
     echo '<p class="description">Diagnostisch hulpmiddel voor WordPress-sites</p>';
     aspera_pagespeed_render();
+    aspera_monitor_render();
     aspera_dashboard_widget_render();
     aspera_session_token_render();
     aspera_admin_page_pdf_export();
@@ -1713,10 +1714,10 @@ function aspera_admin_page_render(): void {
 }
 
 // ── Laadsnelheid (Lighthouse via PageSpeed Insights) ─────────────────────────
-// De browser van de beheerder vraagt de score rechtstreeks op bij Google en
-// alleen na een klik. De server bewaart enkel de uitkomst: geen cron, geen
-// uitgaande requests vanuit PHP en niets op de voorkant. Telt niet mee in de
-// health score, omdat Lighthouse-scores per meting schommelen.
+// Na een klik vraagt de browser van de beheerder de score rechtstreeks op bij
+// Google. Daarnaast meet WP-cron één keer per week (zie Monitor hieronder).
+// Niets op de voorkant. Telt niet mee in de health score, omdat
+// Lighthouse-scores per meting schommelen.
 // De repo is openbaar: de API-sleutel staat per site in een option (of in de
 // constant ASPERA_PAGESPEED_KEY), nooit in deze code.
 
@@ -1738,6 +1739,18 @@ function aspera_pagespeed_scores(): array {
     $raw = get_option( ASPERA_PAGESPEED_OPTION, [] );
     if ( ! is_array( $raw ) || ( $raw['url'] ?? '' ) !== home_url( '/' ) ) return [];
     return $raw;
+}
+
+/**
+ * Bewaart een score en geeft het tijdstip terug.
+ */
+function aspera_pagespeed_store( string $strategy, int $score ): int {
+    $now               = time();
+    $data              = aspera_pagespeed_scores();
+    $data['url']       = home_url( '/' );
+    $data[ $strategy ] = [ 'score' => $score, 'time' => $now ];
+    update_option( ASPERA_PAGESPEED_OPTION, $data, false );
+    return $now;
 }
 
 /**
@@ -1767,11 +1780,8 @@ add_action( 'wp_ajax_aspera_pagespeed_save', function () {
         wp_send_json_error( 'Ongeldige score.' );
     }
 
-    $now               = time();
-    $data              = aspera_pagespeed_scores();
-    $data['url']       = home_url( '/' );
-    $data[ $strategy ] = [ 'score' => $score, 'time' => $now ];
-    update_option( ASPERA_PAGESPEED_OPTION, $data, false );
+    $now = aspera_pagespeed_store( $strategy, $score );
+    aspera_monitor_report_soon();
 
     wp_send_json_success( [
         'score' => $score,
@@ -1913,6 +1923,335 @@ function aspera_pagespeed_render(): void {
     })();
     </script>
     <?php
+}
+
+// ── Monitor: dagelijkse melding aan factuur.asperagrafica.nl ─────────────────
+// De site meldt zichzelf één keer per dag via WP-cron, op een eigen tijdstip in
+// de nacht (afgeleid van het domein), zodat sites op dezelfde server niet
+// tegelijk draaien. Lighthouse wordt één keer per week gemeten. Alles loopt in
+// WP-cron of op verzoek van de ontvanger, nooit in een paginaweergave.
+//
+// De repo is openbaar: er staat geen gedeeld geheim in deze code. Elke site maakt
+// een eigen token. De ontvanger vraagt bij een onbekend token of domein eerst aan
+// het domein zelf of het token klopt (/monitor/verify) en bewaart het daarna.
+// Uitzetten op een site: define( 'ASPERA_MONITOR', false ); in wp-config.php.
+
+const ASPERA_MONITOR_HUB          = 'factuur.asperagrafica.nl';
+const ASPERA_MONITOR_TOKEN_OPTION = 'aspera_monitor_token';
+const ASPERA_MONITOR_LAST_OPTION  = 'aspera_monitor_last';
+const ASPERA_MONITOR_HOOK         = 'aspera_monitor_report';
+const ASPERA_LIGHTHOUSE_HOOK      = 'aspera_lighthouse_run';
+
+/**
+ * Domein van deze site, zonder www.
+ */
+function aspera_monitor_host(): string {
+    $host = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
+    return (string) preg_replace( '/^www\./', '', $host );
+}
+
+/**
+ * Ontwikkelomgevingen en de ontvanger zelf melden zich niet.
+ */
+function aspera_monitor_enabled(): bool {
+    if ( defined( 'ASPERA_MONITOR' ) && ! ASPERA_MONITOR ) return false;
+    if ( wp_get_environment_type() === 'local' ) return false;
+    $host = aspera_monitor_host();
+    return strpos( $host, '.' ) !== false
+        && $host !== ASPERA_MONITOR_HUB
+        && ! filter_var( $host, FILTER_VALIDATE_IP )
+        && ! preg_match( '/(^|\.)aspera-demo\.nl$|\.(local|test|localhost)$/', $host );
+}
+
+/**
+ * Token van deze site. Hoort bij het domein: een kopie van de database op een
+ * ander domein krijgt een eigen token.
+ */
+function aspera_monitor_token( bool $create = true ): string {
+    $data = get_option( ASPERA_MONITOR_TOKEN_OPTION );
+    $host = aspera_monitor_host();
+    if ( is_array( $data ) && ( $data['host'] ?? '' ) === $host && ! empty( $data['token'] ) ) {
+        return (string) $data['token'];
+    }
+    if ( ! $create ) return '';
+    $token = wp_generate_password( 48, false );
+    update_option( ASPERA_MONITOR_TOKEN_OPTION, [ 'host' => $host, 'token' => $token ], false );
+    return $token;
+}
+
+function aspera_monitor_check_token( WP_REST_Request $req ): bool {
+    $token = aspera_monitor_token( false );
+    return $token !== '' && hash_equals( $token, (string) $req->get_header( 'x-aspera-monitor' ) );
+}
+
+/**
+ * Beschikbare updates. Leest wat WordPress zelf al ophaalt en vraagt alleen
+ * opnieuw op als dat ouder is dan een halve dag.
+ */
+function aspera_monitor_updates(): array {
+    if ( ! function_exists( 'get_plugins' ) ) {
+        require_once ABSPATH . 'wp-admin/includes/plugin.php';
+    }
+    $fresh = static fn( $t ): bool => is_object( $t ) && (int) ( $t->last_checked ?? 0 ) > time() - 12 * HOUR_IN_SECONDS;
+
+    if ( ! $fresh( get_site_transient( 'update_plugins' ) ) ) wp_update_plugins();
+    if ( ! $fresh( get_site_transient( 'update_core' ) ) ) wp_version_check();
+
+    $installed = get_plugins();
+    $list      = [];
+    $transient = get_site_transient( 'update_plugins' );
+    foreach ( (array) ( $transient->response ?? [] ) as $file => $update ) {
+        $new = (string) ( is_object( $update ) ? ( $update->new_version ?? '' ) : ( $update['new_version'] ?? '' ) );
+        if ( ! isset( $installed[ $file ] ) || $new === '' || version_compare( $new, (string) $installed[ $file ]['Version'], '<=' ) ) continue;
+        $list[] = [
+            'name' => wp_strip_all_tags( (string) $installed[ $file ]['Name'] ),
+            'from' => (string) $installed[ $file ]['Version'],
+            'to'   => $new,
+        ];
+    }
+
+    $core = '';
+    foreach ( (array) ( get_site_transient( 'update_core' )->updates ?? [] ) as $offer ) {
+        if ( ( $offer->response ?? '' ) === 'upgrade' && version_compare( (string) $offer->current, get_bloginfo( 'version' ), '>' ) ) {
+            $core = (string) $offer->current;
+            break;
+        }
+    }
+
+    return [ 'plugins' => $list, 'core' => $core, 'total' => count( $installed ) ];
+}
+
+/**
+ * Draait een verse audit en stelt de melding samen.
+ */
+function aspera_monitor_collect(): array {
+    $audit = null;
+    try {
+        aspera_ensure_secret_key();
+        $GLOBALS['aspera_monitor_audit'] = true;
+        $request = new WP_REST_Request( 'GET', '/aspera/v1/site/audit' );
+        $request->set_param( 'aspera_key', aspera_get_secret_key() );
+        $response = rest_do_request( $request );
+        if ( ! $response->is_error() ) {
+            $data  = (array) $response->get_data();
+            $audit = [
+                'score'  => (int) $data['health_score'],
+                'total'  => (int) $data['total_violations'],
+                'counts' => array_map( 'intval', (array) $data['severity_counts'] ),
+            ];
+        }
+    } catch ( Throwable $e ) {
+        $audit = null;
+    }
+    unset( $GLOBALS['aspera_monitor_audit'] );
+
+    $state      = aspera_checklist_state();
+    $progress   = aspera_checklist_progress( $state );
+    $updates    = aspera_monitor_updates();
+    $scores     = aspera_pagespeed_scores();
+    $lighthouse = [];
+    foreach ( [ 'mobile', 'desktop' ] as $strategy ) {
+        if ( isset( $scores[ $strategy ]['score'] ) ) {
+            $lighthouse[ $strategy ] = [
+                'score' => (int) $scores[ $strategy ]['score'],
+                'time'  => (int) $scores[ $strategy ]['time'],
+            ];
+        }
+    }
+
+    return [
+        'v'          => 1,
+        'url'        => home_url( '/' ),
+        'name'       => wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES ),
+        'plugin'     => ASPERA_ANALYSIS_API_VERSION,
+        'wp'         => get_bloginfo( 'version' ),
+        'wp_update'  => $updates['core'],
+        'php'        => PHP_VERSION,
+        'plugins'    => [ 'total' => $updates['total'], 'updates' => $updates['plugins'] ],
+        'audit'      => $audit,
+        'checklist'  => [
+            'saved'    => $state['saved_at'] !== '',
+            'pct'      => $progress['pct'],
+            'done'     => $progress['done'],
+            'relevant' => $progress['relevant'],
+        ],
+        'lighthouse'     => $lighthouse,
+        'lighthouse_key' => aspera_pagespeed_key() !== '',
+    ];
+}
+
+/**
+ * Stuurt de melding. Bij een fout volgt één nieuwe poging na een uur; daarna is
+ * de melding van de volgende dag aan de beurt.
+ */
+function aspera_monitor_report( $reason = '' ): bool {
+    if ( ! aspera_monitor_enabled() ) return false;
+    $response = wp_remote_post( 'https://' . ASPERA_MONITOR_HUB . '/wp-json/afa/v1/site-melding', [
+        'timeout'     => 30,
+        'redirection' => 0,
+        'headers'     => [
+            'Content-Type'     => 'application/json',
+            'X-Aspera-Monitor' => aspera_monitor_token(),
+        ],
+        'body'        => wp_json_encode( aspera_monitor_collect() ),
+    ] );
+
+    $code  = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+    $ok    = $code === 200;
+    $last  = get_option( ASPERA_MONITOR_LAST_OPTION );
+    $error = '';
+    if ( ! $ok ) {
+        $body  = is_wp_error( $response ) ? [] : json_decode( wp_remote_retrieve_body( $response ), true );
+        $error = is_wp_error( $response ) ? $response->get_error_message() : 'HTTP ' . $code . ' ' . (string) ( $body['message'] ?? '' );
+    }
+    update_option( ASPERA_MONITOR_LAST_OPTION, [
+        'time'  => $ok ? time() : (int) ( $last['time'] ?? 0 ),
+        'error' => sanitize_text_field( $error ),
+    ], false );
+
+    if ( ! $ok && $reason !== 'opnieuw' && wp_doing_cron() ) {
+        wp_schedule_single_event( time() + HOUR_IN_SECONDS, ASPERA_MONITOR_HOOK, [ 'opnieuw' ] );
+    }
+    return $ok;
+}
+add_action( ASPERA_MONITOR_HOOK, 'aspera_monitor_report' );
+
+/**
+ * Na een wijziging in het dashboard: kort daarna één melding.
+ */
+function aspera_monitor_report_soon(): void {
+    if ( aspera_monitor_enabled() && ! wp_next_scheduled( ASPERA_MONITOR_HOOK, [ 'wijziging' ] ) ) {
+        wp_schedule_single_event( time() + 2 * MINUTE_IN_SECONDS, ASPERA_MONITOR_HOOK, [ 'wijziging' ] );
+    }
+}
+
+/**
+ * Meet één strategie via PageSpeed Insights. De sleutel gaat mee als header,
+ * zodat hij niet in een URL of logbestand terechtkomt.
+ *
+ * @return int|WP_Error Score van 0 tot 100.
+ */
+function aspera_lighthouse_measure( string $strategy ) {
+    $response = wp_remote_get( 'https://www.googleapis.com/pagespeedonline/v5/runPagespeed?' . http_build_query( [
+        'url'      => home_url( '/' ),
+        'strategy' => $strategy,
+        'category' => 'performance',
+        'fields'   => 'lighthouseResult(categories/performance/score,runtimeError)',
+    ] ), [
+        'timeout' => 120,
+        'headers' => [ 'X-Goog-Api-Key' => aspera_pagespeed_key() ],
+    ] );
+    if ( is_wp_error( $response ) ) return $response;
+
+    $data = json_decode( wp_remote_retrieve_body( $response ), true );
+    if ( ! empty( $data['error'] ) ) {
+        return new WP_Error( 'psi', (string) ( $data['error']['message'] ?? 'onbekende fout van Google' ) );
+    }
+    $runtime = $data['lighthouseResult']['runtimeError'] ?? [];
+    if ( ! empty( $runtime['code'] ) && $runtime['code'] !== 'NO_ERROR' ) {
+        return new WP_Error( 'psi', (string) ( $runtime['message'] ?? $runtime['code'] ) );
+    }
+    $score = $data['lighthouseResult']['categories']['performance']['score'] ?? null;
+    return is_numeric( $score ) ? (int) round( $score * 100 ) : new WP_Error( 'psi', 'Google gaf geen score terug' );
+}
+
+/**
+ * Meet mobiel en desktop na elkaar en meldt het resultaat.
+ *
+ * Reden: '' = wekelijks, 'nu' = op verzoek, 'eerste' = alleen als er nog geen
+ * score is, 'opnieuw' = alleen wat het afgelopen uur niet gelukt is.
+ */
+function aspera_lighthouse_run( $reason = '' ): void {
+    if ( ! aspera_monitor_enabled() || aspera_pagespeed_key() === '' ) return;
+    if ( function_exists( 'set_time_limit' ) ) @set_time_limit( 300 );
+
+    $max_age = [ 'eerste' => PHP_INT_MAX, 'opnieuw' => 2 * HOUR_IN_SECONDS ][ $reason ] ?? 0;
+    $failed  = false;
+    $done    = false;
+    foreach ( [ 'mobile', 'desktop' ] as $strategy ) {
+        $time = (int) ( aspera_pagespeed_scores()[ $strategy ]['time'] ?? 0 );
+        if ( $time > 0 && $max_age > 0 && time() - $time < $max_age ) continue;
+        $score = aspera_lighthouse_measure( $strategy );
+        if ( is_wp_error( $score ) ) {
+            $failed = true;
+            continue;
+        }
+        aspera_pagespeed_store( $strategy, $score );
+        $done = true;
+    }
+    if ( $failed && $reason !== 'opnieuw' ) {
+        wp_schedule_single_event( time() + HOUR_IN_SECONDS, ASPERA_LIGHTHOUSE_HOOK, [ 'opnieuw' ] );
+    }
+    if ( $done ) aspera_monitor_report( 'lighthouse' );
+}
+add_action( ASPERA_LIGHTHOUSE_HOOK, 'aspera_lighthouse_run' );
+
+/**
+ * Plant de dagelijkse melding en de wekelijkse meting, elk op een vast eigen
+ * moment tussen 01:00 en 06:00. Alleen in wp-admin, cron en WP-CLI, dus nooit
+ * tijdens een bezoek aan de voorkant.
+ */
+function aspera_monitor_schedule(): void {
+    if ( ! is_admin() && ! wp_doing_cron() && ! ( defined( 'WP_CLI' ) && WP_CLI ) ) return;
+    if ( ! aspera_monitor_enabled() ) {
+        if ( wp_next_scheduled( ASPERA_MONITOR_HOOK ) ) aspera_monitor_unschedule();
+        return;
+    }
+    $slot  = crc32( aspera_monitor_host() );
+    $night = ( new DateTimeImmutable( 'today 01:00', wp_timezone() ) )->modify( '+' . ( $slot % 300 ) . ' minutes' );
+
+    if ( ! wp_next_scheduled( ASPERA_MONITOR_HOOK ) ) {
+        $first = $night->getTimestamp() > time() ? $night : $night->modify( '+1 day' );
+        wp_schedule_event( $first->getTimestamp(), 'daily', ASPERA_MONITOR_HOOK );
+        wp_schedule_single_event( time() + MINUTE_IN_SECONDS, ASPERA_MONITOR_HOOK, [ 'eerste' ] );
+    }
+    if ( ! wp_next_scheduled( ASPERA_LIGHTHOUSE_HOOK ) ) {
+        // Een kwartier na de melding, zodat de twee elkaar niet raken.
+        $first = $night->modify( '+' . ( 1 + intdiv( $slot, 300 ) % 7 ) . ' days +15 minutes' );
+        wp_schedule_event( $first->getTimestamp(), 'weekly', ASPERA_LIGHTHOUSE_HOOK );
+        wp_schedule_single_event( time() + wp_rand( 5, 120 ) * MINUTE_IN_SECONDS, ASPERA_LIGHTHOUSE_HOOK, [ 'eerste' ] );
+    }
+}
+add_action( 'init', 'aspera_monitor_schedule', 20 );
+
+function aspera_monitor_unschedule(): void {
+    wp_unschedule_hook( ASPERA_MONITOR_HOOK );
+    wp_unschedule_hook( ASPERA_LIGHTHOUSE_HOOK );
+}
+register_deactivation_hook( __FILE__, 'aspera_monitor_unschedule' );
+
+add_action( 'rest_api_init', function () {
+    // Bevestigt aan de ontvanger dat het token bij dit domein hoort.
+    register_rest_route( 'aspera/v1', '/monitor/verify', [
+        'methods'             => 'POST',
+        'permission_callback' => 'aspera_monitor_check_token',
+        'callback'            => fn() => [ 'ok' => true, 'host' => aspera_monitor_host() ],
+    ] );
+    // Knop op de ontvanger: verse stand teruggeven, optioneel Lighthouse starten.
+    register_rest_route( 'aspera/v1', '/monitor/run', [
+        'methods'             => 'POST',
+        'permission_callback' => 'aspera_monitor_check_token',
+        'callback'            => function ( WP_REST_Request $req ) {
+            if ( $req->get_param( 'lighthouse' ) && aspera_pagespeed_key() !== '' ) {
+                if ( ! wp_next_scheduled( ASPERA_LIGHTHOUSE_HOOK, [ 'nu' ] ) ) {
+                    wp_schedule_single_event( time() - 1, ASPERA_LIGHTHOUSE_HOOK, [ 'nu' ] );
+                }
+                spawn_cron();
+            }
+            return aspera_monitor_collect();
+        },
+    ] );
+} );
+
+function aspera_monitor_render(): void {
+    if ( ! aspera_monitor_enabled() ) return;
+    $last  = get_option( ASPERA_MONITOR_LAST_OPTION );
+    $time  = (int) ( $last['time'] ?? 0 );
+    $error = (string) ( $last['error'] ?? '' );
+    echo '<p class="description">Meldt zich dagelijks bij ' . esc_html( ASPERA_MONITOR_HUB ) . ' en meet wekelijks de laadsnelheid. Laatste melding: '
+        . esc_html( $time > 0 ? (string) wp_date( 'd-m-Y H:i', $time ) : 'nog niet verstuurd' ) . '.';
+    if ( $error !== '' ) echo ' <strong style="color:#d63638;">Laatste poging mislukt: ' . esc_html( $error ) . '</strong>';
+    echo '</p>';
 }
 
 function aspera_admin_page_pdf_export(): void {
@@ -2171,6 +2510,7 @@ add_action( 'admin_post_aspera_save_checklist', function () {
         'saved_at' => current_time( 'Y-m-d H:i' ),
         'version'  => ASPERA_CHECKLIST_VERSION,
     ], false );
+    aspera_monitor_report_soon();
 
     $redirect( 'saved' );
 } );
@@ -7885,7 +8225,13 @@ add_action( 'rest_api_init', function () {
 
             // Delta-engine: bewaar vorige summary in history voor we overschrijven (max 7 entries, FIFO).
             $prev_summary_raw = get_option( 'aspera_audit_summary' );
-            if ( $prev_summary_raw ) {
+            // De dagelijkse audit van de monitor telt alleen mee als er iets veranderd is,
+            // anders verdringt hij de vergelijking met de vorige echte stand.
+            $prev_summary = json_decode( (string) $prev_summary_raw, true );
+            $unchanged    = ! empty( $GLOBALS['aspera_monitor_audit'] )
+                && (int) ( $prev_summary['score'] ?? -1 ) === (int) $health_score
+                && (int) ( $prev_summary['total_violations'] ?? -1 ) === (int) $total_violations;
+            if ( $prev_summary_raw && ! $unchanged ) {
                 $prev_date    = get_option( 'aspera_audit_date' );
                 $history      = get_option( 'aspera_audit_history', [] );
                 if ( ! is_array( $history ) ) $history = [];
