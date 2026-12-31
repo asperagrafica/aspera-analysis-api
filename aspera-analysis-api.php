@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.3.2
+ * Version: 4.3.3
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.3.2' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.3.3' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -2091,9 +2091,9 @@ function aspera_monitor_proof_file(): string {
     return is_dir( $dir ) && wp_is_writable( $dir ) ? $dir . '/aspera-monitor.txt' : '';
 }
 
-function aspera_monitor_send( string $body ) {
+function aspera_monitor_send( string $body, int $timeout = 30 ) {
     return wp_remote_post( 'https://' . ASPERA_MONITOR_HUB . '/wp-json/afa/v1/site-melding', [
-        'timeout'     => 30,
+        'timeout'     => $timeout,
         'redirection' => 0,
         'headers'     => [
             'Content-Type'     => 'application/json',
@@ -2155,6 +2155,60 @@ add_action( 'upgrader_process_complete', function ( $upgrader, $extra ) {
 }, 20, 2 );
 add_action( '_core_updated_successfully', 'aspera_monitor_report_soon', 20, 0 );
 add_action( 'deleted_plugin', 'aspera_monitor_report_soon', 20, 0 );
+
+/**
+ * Kort bericht met alleen de WordPress-versie en de plugins, zonder audit.
+ *
+ * Gaat direct aan het eind van het verzoek uit, dus zonder op WP-cron en een
+ * bezoeker te wachten, en alleen als er iets veranderd is ten opzichte van het
+ * vorige bericht. De beheerder wacht er niet op: de pagina is dan al verstuurd.
+ */
+function aspera_monitor_versions_send(): void {
+    try {
+        require ABSPATH . WPINC . '/version.php'; // Na een core-update staat de oude versie nog in het geheugen.
+        $updates = aspera_monitor_updates();
+        $body    = (string) wp_json_encode( [
+            'v'             => 1,
+            'versions_only' => true,
+            'url'           => home_url( '/' ),
+            'wp'            => (string) $wp_version,
+            'wp_update'     => version_compare( $updates['core'], (string) $wp_version, '>' ) ? $updates['core'] : '',
+            'plugins'       => [ 'total' => $updates['total'], 'updates' => $updates['plugins'] ],
+        ] );
+        $hash = md5( $body );
+        if ( $hash === get_option( 'aspera_monitor_versions' ) ) return;
+
+        if ( ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+            if ( function_exists( 'litespeed_finish_request' ) ) {
+                litespeed_finish_request();
+            } elseif ( function_exists( 'fastcgi_finish_request' ) ) {
+                fastcgi_finish_request();
+            }
+        }
+        $response = aspera_monitor_send( $body, 10 );
+        if ( (int) wp_remote_retrieve_response_code( $response ) === 200 ) {
+            update_option( 'aspera_monitor_versions', $hash, false );
+        }
+    } catch ( Throwable $e ) {
+        return; // De volledige melding volgt sowieso.
+    }
+}
+
+/**
+ * Zet het korte bericht klaar voor het eind van dit verzoek, hoogstens één keer.
+ */
+function aspera_monitor_versions_queue(): void {
+    static $queued = false;
+    if ( $queued || ! aspera_monitor_enabled() || aspera_monitor_token( false ) === '' ) return;
+    $queued = true;
+    add_action( 'shutdown', 'aspera_monitor_versions_send', PHP_INT_MAX );
+}
+add_action( 'upgrader_process_complete', 'aspera_monitor_versions_queue', 20, 0 );
+add_action( '_core_updated_successfully', 'aspera_monitor_versions_queue', 20, 0 );
+add_action( 'deleted_plugin', 'aspera_monitor_versions_queue', 20, 0 );
+// WordPress zoekt zelf twee keer per dag naar updates. Verandert de uitkomst, dan volgt een bericht.
+add_action( 'set_site_transient_update_plugins', 'aspera_monitor_versions_queue', 20, 0 );
+add_action( 'set_site_transient_update_core', 'aspera_monitor_versions_queue', 20, 0 );
 
 /**
  * Meet één strategie via PageSpeed Insights. De sleutel gaat mee als header,
