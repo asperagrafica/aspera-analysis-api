@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.3.1
+ * Version: 4.3.2
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.3.1' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.3.2' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -2140,13 +2140,21 @@ function aspera_monitor_report( $reason = '' ): bool {
 add_action( ASPERA_MONITOR_HOOK, 'aspera_monitor_report' );
 
 /**
- * Na een wijziging in het dashboard: kort daarna één melding.
+ * Na een wijziging of update: kort daarna één melding. Elke volgende wijziging
+ * schuift hem op, zodat een reeks updates samen één melding geeft.
  */
 function aspera_monitor_report_soon(): void {
-    if ( aspera_monitor_enabled() && ! wp_next_scheduled( ASPERA_MONITOR_HOOK, [ 'wijziging' ] ) ) {
-        wp_schedule_single_event( time() + 2 * MINUTE_IN_SECONDS, ASPERA_MONITOR_HOOK, [ 'wijziging' ] );
-    }
+    if ( ! aspera_monitor_enabled() ) return;
+    wp_clear_scheduled_hook( ASPERA_MONITOR_HOOK, [ 'wijziging' ] );
+    wp_schedule_single_event( time() + 2 * MINUTE_IN_SECONDS, ASPERA_MONITOR_HOOK, [ 'wijziging' ] );
 }
+
+// Updates van plugins en WordPress, via wp-admin, WP-CLI of automatisch.
+add_action( 'upgrader_process_complete', function ( $upgrader, $extra ) {
+    if ( in_array( $extra['type'] ?? '', [ 'plugin', 'core' ], true ) ) aspera_monitor_report_soon();
+}, 20, 2 );
+add_action( '_core_updated_successfully', 'aspera_monitor_report_soon', 20, 0 );
+add_action( 'deleted_plugin', 'aspera_monitor_report_soon', 20, 0 );
 
 /**
  * Meet één strategie via PageSpeed Insights. De sleutel gaat mee als header,
