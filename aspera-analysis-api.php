@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.3.4
+ * Version: 4.4.0
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.3.4' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.4.0' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -1941,6 +1941,7 @@ function aspera_pagespeed_render(): void {
 const ASPERA_MONITOR_HUB          = 'factuur.asperagrafica.nl';
 const ASPERA_MONITOR_TOKEN_OPTION = 'aspera_monitor_token';
 const ASPERA_MONITOR_LAST_OPTION  = 'aspera_monitor_last';
+const ASPERA_MONITOR_MAIL_OPTION  = 'aspera_monitor_mail';
 const ASPERA_MONITOR_HOOK         = 'aspera_monitor_report';
 const ASPERA_LIGHTHOUSE_HOOK      = 'aspera_lighthouse_run';
 
@@ -2088,6 +2089,8 @@ function aspera_monitor_collect( int $updates_max_age = 12 * HOUR_IN_SECONDS ): 
         ],
         'lighthouse'     => $lighthouse,
         'lighthouse_key' => aspera_pagespeed_key() !== '',
+        'mail_active'    => function_exists( 'wp_mail_smtp' ),
+        'mail'           => aspera_monitor_mail_state() ?: null,
     ];
 }
 
@@ -2166,6 +2169,18 @@ add_action( '_core_updated_successfully', 'aspera_monitor_report_soon', 20, 0 );
 add_action( 'deleted_plugin', 'aspera_monitor_report_soon', 20, 0 );
 
 /**
+ * Rondt de paginaweergave af, zodat de bezoeker niet op een bericht wacht.
+ */
+function aspera_monitor_finish_request(): void {
+    if ( defined( 'WP_CLI' ) && WP_CLI ) return;
+    if ( function_exists( 'litespeed_finish_request' ) ) {
+        litespeed_finish_request();
+    } elseif ( function_exists( 'fastcgi_finish_request' ) ) {
+        fastcgi_finish_request();
+    }
+}
+
+/**
  * Kort bericht met alleen de WordPress-versie en de plugins, zonder audit.
  *
  * Gaat direct aan het eind van het verzoek uit, dus zonder op WP-cron en een
@@ -2187,13 +2202,7 @@ function aspera_monitor_versions_send(): void {
         $hash = md5( $body );
         if ( $hash === get_option( 'aspera_monitor_versions' ) ) return;
 
-        if ( ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
-            if ( function_exists( 'litespeed_finish_request' ) ) {
-                litespeed_finish_request();
-            } elseif ( function_exists( 'fastcgi_finish_request' ) ) {
-                fastcgi_finish_request();
-            }
-        }
+        aspera_monitor_finish_request();
         $response = aspera_monitor_send( $body, 10 );
         if ( (int) wp_remote_retrieve_response_code( $response ) === 200 ) {
             update_option( 'aspera_monitor_versions', $hash, false );
@@ -2218,6 +2227,93 @@ add_action( 'deleted_plugin', 'aspera_monitor_versions_queue', 20, 0 );
 // WordPress zoekt zelf twee keer per dag naar updates. Verandert de uitkomst, dan volgt een bericht.
 add_action( 'set_site_transient_update_plugins', 'aspera_monitor_versions_queue', 20, 0 );
 add_action( 'set_site_transient_update_core', 'aspera_monitor_versions_queue', 20, 0 );
+
+/**
+ * Lopende mailstoring volgens WP Mail SMTP, of een lege array.
+ *
+ * Bevat nooit ontvanger, onderwerp of inhoud. Zonder actieve WP Mail SMTP is er
+ * niets te melden; dat de plugin ontbreekt, meldt de audit al.
+ */
+function aspera_monitor_mail_state(): array {
+    $state = function_exists( 'wp_mail_smtp' ) ? get_option( ASPERA_MONITOR_MAIL_OPTION ) : [];
+    return is_array( $state ) ? $state : [];
+}
+
+/**
+ * Mislukte verzending vastleggen. Het eerste bericht gaat direct uit, daarna
+ * hoogstens één per uur zolang het misgaat. De ontvanger bepaalt wanneer er een
+ * mail volgt.
+ */
+function aspera_monitor_mail_failed( $message = '', $mailcatcher = null, $mailer = '', $code = '', $http = 0 ): void {
+    try {
+        if ( ! aspera_monitor_enabled() ) return;
+        $GLOBALS['aspera_monitor_mail_failed'] = true;
+
+        $text = html_entity_decode( (string) $message, ENT_QUOTES, 'UTF-8' );
+        $text = (string) preg_replace( '/[^\s<>"\'(),;:]+@[^\s<>"\'(),;:]+/', '[e-mailadres]', $text );
+        $old  = aspera_monitor_mail_state();
+        $due  = (int) ( $old['sent'] ?? 0 ) < time() - HOUR_IN_SECONDS;
+        update_option( ASPERA_MONITOR_MAIL_OPTION, [
+            'since'  => (int) ( $old['since'] ?? time() ),
+            'last'   => time(),
+            'count'  => (int) ( $old['count'] ?? 0 ) + 1,
+            'mailer' => sanitize_key( (string) $mailer ),
+            'code'   => mb_substr( sanitize_text_field( (string) $code ), 0, 60 ),
+            'http'   => (int) $http,
+            'error'  => mb_substr( sanitize_text_field( $text ), 0, 300 ),
+            'sent'   => $due ? time() : (int) $old['sent'],
+        ], false );
+        if ( $due ) aspera_monitor_mail_queue();
+    } catch ( Throwable $e ) {
+        return; // Een fout hier mag het verzenden nooit raken.
+    }
+}
+add_action( 'wp_mail_smtp_mailcatcher_send_failed', 'aspera_monitor_mail_failed', 10, 5 );
+
+/**
+ * Geslaagde verzending: de storing is voorbij. Niet als in hetzelfde verzoek ook
+ * een mail mislukte, want dan kwam bijvoorbeeld de bevestiging aan de bezoeker
+ * wel aan en het formulierbericht niet.
+ */
+function aspera_monitor_mail_sent(): void {
+    if ( ! empty( $GLOBALS['aspera_monitor_mail_failed'] ) || ! aspera_monitor_mail_state() ) return;
+    delete_option( ASPERA_MONITOR_MAIL_OPTION );
+    aspera_monitor_mail_queue();
+}
+// Other SMTP en PHP mail.
+add_action( 'wp_mail_smtp_mailcatcher_smtp_send_after', function ( $is_sent = false ): void {
+    if ( $is_sent === true ) aspera_monitor_mail_sent();
+} );
+// Brevo en andere API's: deze hook vuurt ook na een mislukte verzending.
+add_action( 'wp_mail_smtp_mailcatcher_send_after', function ( $mailer = null ): void {
+    if ( is_object( $mailer ) && method_exists( $mailer, 'is_email_sent' ) && $mailer->is_email_sent() === true ) aspera_monitor_mail_sent();
+} );
+
+/**
+ * Kort bericht over de mail, aan het eind van het verzoek. Komt het niet aan,
+ * dan gaat de stand mee met een volledige melding.
+ */
+function aspera_monitor_mail_send(): void {
+    try {
+        aspera_monitor_finish_request();
+        $response = aspera_monitor_send( (string) wp_json_encode( [
+            'v'         => 1,
+            'mail_only' => true,
+            'url'       => home_url( '/' ),
+            'mail'      => aspera_monitor_mail_state() ?: null,
+        ] ), 10 );
+        if ( (int) wp_remote_retrieve_response_code( $response ) !== 200 ) aspera_monitor_report_soon();
+    } catch ( Throwable $e ) {
+        return; // De volledige melding volgt sowieso.
+    }
+}
+
+function aspera_monitor_mail_queue(): void {
+    static $queued = false;
+    if ( $queued || ! aspera_monitor_enabled() ) return;
+    $queued = true;
+    add_action( 'shutdown', 'aspera_monitor_mail_send', PHP_INT_MAX );
+}
 
 /**
  * Meet één strategie via PageSpeed Insights. De sleutel gaat mee als header,
