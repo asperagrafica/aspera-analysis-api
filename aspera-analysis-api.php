@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AsperAi Site Tools
  * Description: Server-side site-audit en herstel-acties voor Aspera-websites. Read-only REST-endpoints voor analyse (SCF, plugins, navigatie, cache, SMTP, beveiliging, database, site-health) plus deterministische fix-acties via wp-admin (orphaned meta, scheduled actions, restanten van Impreza en WPBakery).
- * Version: 4.4.0
+ * Version: 4.5.0
  * Requires PHP: 8.0
  * Author: Aspera
  */
@@ -10,7 +10,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 if ( ! defined( 'ASPERA_ANALYSIS_API_VERSION' ) ) {
-    define( 'ASPERA_ANALYSIS_API_VERSION', '4.4.0' );
+    define( 'ASPERA_ANALYSIS_API_VERSION', '4.5.0' );
 }
 
 // PHP-versiedrempels op een Aspera-site, in twee trappen:
@@ -1942,6 +1942,7 @@ const ASPERA_MONITOR_HUB          = 'factuur.asperagrafica.nl';
 const ASPERA_MONITOR_TOKEN_OPTION = 'aspera_monitor_token';
 const ASPERA_MONITOR_LAST_OPTION  = 'aspera_monitor_last';
 const ASPERA_MONITOR_MAIL_OPTION  = 'aspera_monitor_mail';
+const ASPERA_MONITOR_SITE_OPTION  = 'aspera_monitor_site';
 const ASPERA_MONITOR_HOOK         = 'aspera_monitor_report';
 const ASPERA_LIGHTHOUSE_HOOK      = 'aspera_lighthouse_run';
 
@@ -1985,6 +1986,45 @@ function aspera_monitor_token( bool $create = true ): string {
 function aspera_monitor_check_token( WP_REST_Request $req ): bool {
     $token = aspera_monitor_token( false );
     return $token !== '' && hash_equals( $token, (string) $req->get_header( 'x-aspera-monitor' ) );
+}
+
+/**
+ * Wat de ontvanger over deze site weet, of null zolang hij niets teruggemeld
+ * heeft. Hoort bij het domein, net als het token.
+ *
+ * @return array{host:string,supportpakket:bool}|null
+ */
+function aspera_monitor_site(): ?array {
+    $data = get_option( ASPERA_MONITOR_SITE_OPTION );
+    return is_array( $data ) && ( $data['host'] ?? '' ) === aspera_monitor_host() ? $data : null;
+}
+
+/**
+ * Bewaart het blok 'site' van de ontvanger. Een oudere ontvanger stuurt het niet
+ * mee; dan blijft de laatst bekende stand staan.
+ *
+ * @param mixed $site Blok uit het antwoord of het verzoek.
+ */
+function aspera_monitor_site_store( $site ): void {
+    if ( ! is_array( $site ) || ! isset( $site['supportpakket'] ) ) return;
+    update_option( ASPERA_MONITOR_SITE_OPTION, [
+        'host'          => aspera_monitor_host(),
+        'supportpakket' => (bool) $site['supportpakket'],
+    ], false );
+}
+
+/**
+ * Stand van de checklist zoals die in de melding gaat.
+ */
+function aspera_monitor_checklist(): array {
+    $state    = aspera_checklist_state();
+    $progress = aspera_checklist_progress( $state );
+    return [
+        'saved'    => $state['saved_at'] !== '',
+        'pct'      => $progress['pct'],
+        'done'     => $progress['done'],
+        'relevant' => $progress['relevant'],
+    ];
 }
 
 /**
@@ -2057,8 +2097,6 @@ function aspera_monitor_collect( int $updates_max_age = 12 * HOUR_IN_SECONDS ): 
     }
     unset( $GLOBALS['aspera_monitor_audit'] );
 
-    $state      = aspera_checklist_state();
-    $progress   = aspera_checklist_progress( $state );
     $updates    = aspera_monitor_updates( $updates_max_age );
     $scores     = aspera_pagespeed_scores();
     $lighthouse = [];
@@ -2081,12 +2119,7 @@ function aspera_monitor_collect( int $updates_max_age = 12 * HOUR_IN_SECONDS ): 
         'php'        => PHP_VERSION,
         'plugins'    => [ 'total' => $updates['total'], 'updates' => $updates['plugins'] ],
         'audit'      => $audit,
-        'checklist'  => [
-            'saved'    => $state['saved_at'] !== '',
-            'pct'      => $progress['pct'],
-            'done'     => $progress['done'],
-            'relevant' => $progress['relevant'],
-        ],
+        'checklist'  => aspera_monitor_checklist(),
         'lighthouse'     => $lighthouse,
         'lighthouse_key' => aspera_pagespeed_key() !== '',
         'mail_active'    => function_exists( 'wp_mail_smtp' ),
@@ -2104,7 +2137,7 @@ function aspera_monitor_proof_file(): string {
 }
 
 function aspera_monitor_send( string $body, int $timeout = 30 ) {
-    return wp_remote_post( 'https://' . ASPERA_MONITOR_HUB . '/wp-json/afa/v1/site-melding', [
+    $response = wp_remote_post( 'https://' . ASPERA_MONITOR_HUB . '/wp-json/afa/v1/site-melding', [
         'timeout'     => $timeout,
         'redirection' => 0,
         'headers'     => [
@@ -2113,6 +2146,11 @@ function aspera_monitor_send( string $body, int $timeout = 30 ) {
         ],
         'body'        => $body,
     ] );
+    if ( (int) wp_remote_retrieve_response_code( $response ) === 200 ) {
+        $answer = json_decode( wp_remote_retrieve_body( $response ), true );
+        aspera_monitor_site_store( $answer['site'] ?? null );
+    }
+    return $response;
 }
 
 /**
@@ -2121,7 +2159,9 @@ function aspera_monitor_send( string $body, int $timeout = 30 ) {
  */
 function aspera_monitor_report( $reason = '' ): bool {
     if ( ! aspera_monitor_enabled() ) return false;
-    $body     = (string) wp_json_encode( aspera_monitor_collect() );
+    $site     = aspera_monitor_site();
+    $data     = aspera_monitor_collect();
+    $body     = (string) wp_json_encode( $data );
     $response = aspera_monitor_send( $body );
 
     // De ontvanger kon het token niet via REST bevestigen: nog één keer, nu met het controlebestand.
@@ -2133,6 +2173,10 @@ function aspera_monitor_report( $reason = '' ): bool {
 
     $code  = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
     $ok    = $code === 200;
+    // Het antwoord heeft automatische checklist-items gewijzigd: de verstuurde voortgang klopt niet meer.
+    if ( $ok && aspera_monitor_site() !== $site ) {
+        aspera_monitor_send( (string) wp_json_encode( [ 'checklist' => aspera_monitor_checklist() ] + $data ) );
+    }
     $last  = get_option( ASPERA_MONITOR_LAST_OPTION );
     $error = '';
     if ( ! $ok ) {
@@ -2422,6 +2466,7 @@ add_action( 'rest_api_init', function () {
         'methods'             => 'POST',
         'permission_callback' => 'aspera_monitor_check_token',
         'callback'            => function ( WP_REST_Request $req ) {
+            aspera_monitor_site_store( $req->get_param( 'site' ) );
             if ( $req->get_param( 'lighthouse' ) && aspera_pagespeed_key() !== '' ) {
                 if ( ! wp_next_scheduled( ASPERA_LIGHTHOUSE_HOOK, [ 'nu' ] ) ) {
                     wp_schedule_single_event( time() - 1, ASPERA_LIGHTHOUSE_HOOK, [ 'nu' ] );
@@ -2476,14 +2521,15 @@ function aspera_admin_page_pdf_export(): void {
 }
 
 // ── Lanceer-checklist ────────────────────────────────────────────────────────
-// Handmatige opleveringschecklist. Alleen de gebruiker vinkt af; de plugin
-// bepaalt niets zelf. State staat in één option; de definitie hieronder is
+// Handmatige opleveringschecklist. De gebruiker vinkt af; alleen de items in
+// aspera_checklist_auto() volgen de stand op factuur.asperagrafica.nl en zijn
+// niet handmatig te wijzigen. State staat in één option; de definitie hieronder is
 // leidend, zodat nieuwe items bij een plugin-update automatisch ongevinkt
 // bij de bestaande lijst verschijnen. Item-keys zijn permanent: nooit
 // hernoemen of hergebruiken, anders verschuiven bestaande vinkjes.
 
 const ASPERA_CHECKLIST_PAGE_SLUG = 'aspera-launch-checklist';
-const ASPERA_CHECKLIST_VERSION   = '1.7.0';
+const ASPERA_CHECKLIST_VERSION   = '1.8.0';
 const ASPERA_CHECKLIST_OPTION    = 'aspera_launch_checklist';
 
 /**
@@ -2577,9 +2623,8 @@ function aspera_checklist_definition(): array {
             'cookies_wpconsent' => 'Cookiemelding (WPConsent) ingesteld; tracking start pas na toestemming',
         ],
         'Aspera Grafica' => [
-            'ag_excel_websites'   => 'Site toegevoegd aan het Excel-overzicht van websites',
-            'ag_password_manager' => 'Inloggegevens opgeslagen in de wachtwoordmanager',
-            'ag_excel_support'    => 'Site toegevoegd aan het Excel-overzicht van supportpakketten',
+            'ag_website_dashboard' => 'Site toegevoegd aan website-dashboard',
+            'ag_supportpakket'     => 'Supportpakket actief',
         ],
         'Gebruikersbeheer' => [
             'gb_admin_menu_editor' => 'Admin Menu Editor handmatig ingesteld voor deze site',
@@ -2602,13 +2647,30 @@ function aspera_checklist_all_keys(): array {
 }
 
 /**
+ * Items die de stand op factuur.asperagrafica.nl volgen, met hun status.
+ * Zonder terugmelding (demosite, nog niet aangemeld) staan ze open. Zonder
+ * supportpakket telt dat item niet mee.
+ *
+ * @return array<string,string> key => checked, open of ignored.
+ */
+function aspera_checklist_auto(): array {
+    $site = aspera_monitor_site();
+    return [
+        'ag_website_dashboard' => $site ? 'checked' : 'open',
+        'ag_supportpakket'     => ! $site ? 'open' : ( $site['supportpakket'] ? 'checked' : 'ignored' ),
+    ];
+}
+
+/**
  * Opgeslagen state, gefilterd op keys die nog in de definitie voorkomen.
- * Onbekende keys (verwijderde items) worden genegeerd, niet gewist.
+ * Onbekende keys (verwijderde items) worden genegeerd, niet gewist. De
+ * automatische items komen nooit uit de option.
  */
 function aspera_checklist_state(): array {
     $raw = get_option( ASPERA_CHECKLIST_OPTION, [] );
     if ( ! is_array( $raw ) ) $raw = [];
-    $valid = array_flip( aspera_checklist_all_keys() );
+    $auto  = aspera_checklist_auto();
+    $valid = array_diff_key( array_flip( aspera_checklist_all_keys() ), $auto );
 
     $filter = function ( $list ) use ( $valid ): array {
         $out = [];
@@ -2620,8 +2682,8 @@ function aspera_checklist_state(): array {
     };
 
     return [
-        'checked'  => $filter( $raw['checked'] ?? [] ),
-        'ignored'  => $filter( $raw['ignored'] ?? [] ),
+        'checked'  => $filter( $raw['checked'] ?? [] ) + array_fill_keys( array_keys( $auto, 'checked', true ), true ),
+        'ignored'  => $filter( $raw['ignored'] ?? [] ) + array_fill_keys( array_keys( $auto, 'ignored', true ), true ),
         'saved_at' => (string) ( $raw['saved_at'] ?? '' ),
         'version'  => (string) ( $raw['version'] ?? '' ),
     ];
@@ -2682,7 +2744,7 @@ add_action( 'admin_post_aspera_save_checklist', function () {
         $redirect( 'reset' );
     }
 
-    $valid   = array_flip( aspera_checklist_all_keys() );
+    $valid   = array_diff_key( array_flip( aspera_checklist_all_keys() ), aspera_checklist_auto() );
     $sanit   = function ( $input ) use ( $valid ): array {
         $out = [];
         foreach ( (array) $input as $k ) {
@@ -2713,6 +2775,7 @@ function aspera_checklist_page_render(): void {
     $state      = aspera_checklist_state();
     $checked    = $state['checked'];
     $ignored    = $state['ignored'];
+    $auto       = aspera_checklist_auto();
 
     [
         'total'    => $total_all,
@@ -2756,6 +2819,7 @@ function aspera_checklist_page_render(): void {
         #aspera-checklist-page .aspera-cl-item input[type="checkbox"] { margin:0; flex-shrink:0; }
         #aspera-checklist-page .aspera-cl-ignore { visibility:hidden; font-size:11px; background:none; border:1px solid #c3c4c7; border-radius:3px; padding:2px 8px; color:#50575e; cursor:pointer; flex-shrink:0; }
         #aspera-checklist-page .aspera-cl-item:hover .aspera-cl-ignore { visibility:visible; }
+        #aspera-checklist-page .aspera-cl-auto { font-size:11px; color:#646970; flex-shrink:0; }
         #aspera-checklist-page .aspera-cl-ignore:hover { background:#f0f0f1; color:#1d2327; }
         #aspera-checklist-page .aspera-cl-item.is-ignored { display:none; }
         #aspera-checklist-page.show-ignored .aspera-cl-item.is-ignored { display:flex; opacity:0.45; background:#f6f7f7; }
@@ -2804,11 +2868,16 @@ function aspera_checklist_page_render(): void {
         foreach ( $items as $key => $label ) {
             $is_ignored = isset( $ignored[ $key ] );
             $is_checked = isset( $checked[ $key ] );
+            $is_auto    = isset( $auto[ $key ] );
             echo '<div class="aspera-cl-item' . ( $is_ignored ? ' is-ignored' : '' ) . '" data-key="' . esc_attr( $key ) . '">';
-            echo '<input type="checkbox" id="cl-' . esc_attr( $key ) . '" name="aspera_check[]" value="' . esc_attr( $key ) . '"' . checked( $is_checked, true, false ) . '>';
+            echo '<input type="checkbox" id="cl-' . esc_attr( $key ) . '" name="aspera_check[]" value="' . esc_attr( $key ) . '"' . checked( $is_checked, true, false ) . disabled( $is_auto, true, false ) . '>';
             echo '<label for="cl-' . esc_attr( $key ) . '">' . esc_html( $label ) . '</label>';
-            echo '<input type="hidden" class="aspera-cl-ignored-input" name="aspera_ignored[]" value="' . esc_attr( $key ) . '"' . ( $is_ignored ? '' : ' disabled' ) . '>';
-            echo '<button type="button" class="aspera-cl-ignore">' . ( $is_ignored ? 'Meetellen' : 'Negeren' ) . '</button>';
+            if ( $is_auto ) {
+                echo '<span class="aspera-cl-auto">Automatisch via ' . esc_html( ASPERA_MONITOR_HUB ) . '</span>';
+            } else {
+                echo '<input type="hidden" class="aspera-cl-ignored-input" name="aspera_ignored[]" value="' . esc_attr( $key ) . '"' . ( $is_ignored ? '' : ' disabled' ) . '>';
+                echo '<button type="button" class="aspera-cl-ignore">' . ( $is_ignored ? 'Meetellen' : 'Negeren' ) . '</button>';
+            }
             echo '</div>';
         }
         echo '</div>';
@@ -5632,8 +5701,8 @@ add_action( 'rest_api_init', function () {
 
     /**
      * GET /wp-json/aspera/v1/checklist
-     * Stand van de handmatige lanceer-checklist, alleen-lezen. Afvinken gebeurt uitsluitend
-     * in wp-admin; het endpoint telt niet mee in /site/audit.
+     * Stand van de lanceer-checklist, alleen-lezen. Afvinken gebeurt uitsluitend in wp-admin,
+     * behalve items met automatic = true; het endpoint telt niet mee in /site/audit.
      *
      * Parameter status (optioneel): checked, open of ignored. Filtert alleen de items;
      * de samenvatting gaat altijd over de hele lijst.
@@ -5652,6 +5721,7 @@ add_action( 'rest_api_init', function () {
             $state    = aspera_checklist_state();
             $progress = aspera_checklist_progress( $state );
             $filter   = (string) $req->get_param( 'status' );
+            $auto     = aspera_checklist_auto();
 
             $items = [];
             foreach ( aspera_checklist_definition() as $category => $cat_items ) {
@@ -5661,10 +5731,11 @@ add_action( 'rest_api_init', function () {
                         : ( isset( $state['checked'][ $key ] ) ? 'checked' : 'open' );
                     if ( $filter !== '' && $status !== $filter ) continue;
                     $items[] = [
-                        'key'      => $key,
-                        'label'    => $label,
-                        'category' => $category,
-                        'status'   => $status,
+                        'key'       => $key,
+                        'label'     => $label,
+                        'category'  => $category,
+                        'status'    => $status,
+                        'automatic' => isset( $auto[ $key ] ),
                     ];
                 }
             }
